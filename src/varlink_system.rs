@@ -35,7 +35,7 @@ pub type SharedDescribe = Shared<BoxFuture<'static, Result<ManagerRuntime, Arc<a
 /// No `spawn_blocking` here, unlike the streaming `io.systemd.Metrics.List`
 /// call in `varlink_units`: a single-shot zlink call holds no `!Send` stream
 /// across an await, so it runs on the main runtime like any other future.
-async fn describe_runtime(
+pub(crate) async fn describe_runtime(
     endpoint: &crate::varlink::endpoint::VarlinkEndpoint,
 ) -> anyhow::Result<ManagerRuntime> {
     let mut conn = endpoint.connect().await?;
@@ -165,5 +165,20 @@ mod tests {
         let runtime = output.runtime.expect("reply should have a runtime section");
         assert!(runtime.version.is_none());
         assert!(runtime.system_state.is_none());
+        assert!(runtime.units_load_timestamp.is_none());
+    }
+
+    #[test]
+    fn test_units_load_timestamp_parses() {
+        // As systemd 263 reports it after a daemon-reload or daemon-reexec.
+        let output: DescribeOutput = serde_json::from_str(
+            r#"{"runtime": {"UnitsLoadTimestamp": {"realtime": 1796146947417765, "monotonic": 655315422843}}}"#,
+        )
+        .expect("Describe reply should deserialize");
+        let runtime = output.runtime.expect("reply should have a runtime section");
+        assert_eq!(
+            runtime.units_load_timestamp.and_then(|ts| ts.realtime),
+            Some(1796146947417765)
+        );
     }
 }

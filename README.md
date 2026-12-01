@@ -30,7 +30,11 @@ monitord ... know how happy your systemd is! 😊
     for anything monitord reads from it: the method exists in v258, but the
     per-type context sections it returns are added by `varlink-service.c` and
     `varlink-timer.c`, which first appear in v261 — so per-service stats and
-    service types are unavailable before then. v261+ also for job listing
+    service types are unavailable before then. v261+ also for job listing.
+    The units collector also reads `Manager.Describe`'s `UnitsLoadTimestamp`
+    (in the IDL from v259) to key its cross-cycle `Unit.List` caches, so they
+    work from boot and still see a `daemon-reexec`; without it they fall back
+    to `ReloadCount` and stay off until PID 1's first reload
   - machined (`io.systemd.Machine.List` on
     `/run/systemd/machine/io.systemd.Machine`, used today for machine
     enumeration): v257+
@@ -235,7 +239,8 @@ state_stats_time_in_state = true
 ignore_inactive_oneshot_services = true
 # Varlink only: reuse each [services] unit's io.systemd.Unit.List reply for up
 # to this many seconds. It is refetched sooner when the unit changes state or
-# systemd reloads; cgroup counters are still read every cycle. 0 disables.
+# systemd reloads or reexecs; cgroup counters are still read every cycle.
+# 0 disables.
 service_details_cache_max_age_secs = 300
 
 # Filter what services you want collect state stats for

@@ -663,6 +663,7 @@ async fn collect_container_units_varlink(
         Arc::clone(config),
         stats.clone(),
         crate::varlink_units::shared_metrics(metrics),
+        &manager,
     )
     .await?;
     crate::varlink_units::apply_unit_details(&manager, stats, config, container_root, &discovery)

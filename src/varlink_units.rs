@@ -440,6 +440,9 @@ pub struct UnitDiscovery {
     pub timer_names: Vec<String>,
     /// `io.systemd.Manager.ReloadCount`, which invalidates every reload cache.
     pub reload_count: Option<u64>,
+    /// `UnitsLoadTimestamp` from `Manager.Describe`, the other half of the
+    /// reload cache key (see `ReloadEpoch`). Filled in by `update_unit_stats`.
+    pub units_load: UnitsLoad,
     /// Realtime `StateChangeTimestamp` of every unit in the stream, which says
     /// whether a cached timer is still current.
     pub state_changes: HashMap<String, u64>,
@@ -462,15 +465,16 @@ const MAX_CACHED_ENDPOINTS: usize = 64;
 /// serves those one at a time, so every lookup skipped here is PID 1 time saved
 /// on each cycle.
 ///
-/// Entries live as long as `ReloadCount` holds still. Compared with `!=` since a
-/// `daemon-reexec` resets it to 0 rather than bumping it. Only units used last
-/// cycle are kept, so one that ran or went away since is asked about again.
+/// Entries live as long as the [`ReloadEpoch`] holds still. Compared with `!=`
+/// since a `daemon-reexec` resets `ReloadCount` to 0 rather than bumping it.
+/// Only units used last cycle are kept, so one that ran or went away since is
+/// asked about again.
 ///
 /// A process static because the exporter calls `stat_collector` once per scrape,
 /// so nothing owned by that call would outlive a cycle.
 #[derive(Debug)]
 struct ReloadCache<V> {
-    endpoints: HashMap<String, (u64, HashMap<String, V>)>,
+    endpoints: HashMap<String, (ReloadEpoch, HashMap<String, V>)>,
 }
 
 impl<V> Default for ReloadCache<V> {
@@ -506,43 +510,89 @@ fn lock_cache<V>(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The `ReloadCount` to key every reload cache on, or None to skip them.
+/// What PID 1's `Manager.Describe` said about `UnitsLoadTimestamp`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UnitsLoad {
+    /// Describe was not available this cycle (no varlink, or it failed).
+    #[default]
+    Unknown,
+    /// Describe answered without one: PID 1 has neither reloaded nor
+    /// reexecuted since boot.
+    NeverReloaded,
+    /// Realtime usec of PID 1's last daemon-reload or daemon-reexec.
+    At(u64),
+}
+
+impl UnitsLoad {
+    pub fn from_runtime(runtime: &crate::varlink::manager::ManagerRuntime) -> Self {
+        match runtime.units_load_timestamp.and_then(|ts| ts.realtime) {
+            Some(usec) => Self::At(usec),
+            None => Self::NeverReloaded,
+        }
+    }
+}
+
+/// What every reload cache is keyed on: anything that re-reads unit files
+/// must change it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReloadEpoch {
+    reload_count: u64,
+    units_load: UnitsLoad,
+}
+
+/// The [`ReloadEpoch`] to key every reload cache on, or None to skip them.
 ///
 /// PID 1 does not serialize `ReloadCount`, so a `daemon-reexec` resets it to 0.
-/// From a nonzero count that is a change like any reload, but from 0 it is
-/// not, and a reexec keeps every unit's StateChangeTimestamp while timers
-/// re-enter waiting with a freshly drawn `RandomizedDelaySec`. A count of 0
-/// therefore can't tell us a cached deadline is still right. The same goes for
-/// a service's config fields (`RestartUSec`, `WatchdogUSec`, `Type`, ...),
-/// which a reexec re-reads from disk. Hosts leave 0 at their first reload, so
-/// this costs the caches little in practice.
-fn nonzero_reload_count(reload_count: Option<u64>) -> Option<u64> {
-    reload_count.filter(|&count| count != 0)
+/// From a nonzero count that is a change like any reload, but from 0 it is not,
+/// and a reexec keeps every unit's StateChangeTimestamp while timers re-enter
+/// waiting with a freshly drawn `RandomizedDelaySec`, and a service's config
+/// fields (`RestartUSec`, `WatchdogUSec`, `Type`, ...) are re-read from disk.
+///
+/// `UnitsLoadTimestamp` closes that gap: every reload and every reexec sets it,
+/// and it is absent only until the first of either since boot. So with it a
+/// count of 0 is as good a key as any other, which matters because a host that
+/// never reloads after boot would otherwise run uncached until it does. Without
+/// Describe (Unknown) the old rule stands: a count of 0 can't be trusted.
+///
+/// Version dependency: `NeverReloaded` trusts that an absent field means PID 1
+/// really has not reloaded, which only holds where Describe can send it. It is
+/// in the `io.systemd.Manager` IDL from v259 (checked against 259.9), and this
+/// path needs v260+ for the metrics stream and v261+ for `Unit.List` contexts,
+/// so every PID 1 that gets here has it. If this path is ever backported below
+/// the field's introduction, gate `NeverReloaded` on the systemd version (treat
+/// it as `Unknown`), or a reexec from 0 on a field-less PID 1 would go unseen.
+fn reload_epoch(reload_count: Option<u64>, units_load: UnitsLoad) -> Option<ReloadEpoch> {
+    let reload_count = reload_count?;
+    if reload_count == 0 && units_load == UnitsLoad::Unknown {
+        return None;
+    }
+    Some(ReloadEpoch {
+        reload_count,
+        units_load,
+    })
 }
 
 impl<V> ReloadCache<V> {
     /// Hand over what is still valid for `endpoint`, leaving nothing behind:
     /// `store` puts back the set this cycle actually used.
-    fn take(&mut self, endpoint: &str, reload_count: Option<u64>) -> HashMap<String, V> {
-        match (self.endpoints.remove(endpoint), reload_count) {
-            (Some((cached_count, entries)), Some(reload_count)) if cached_count == reload_count => {
-                entries
-            }
+    fn take(&mut self, endpoint: &str, epoch: Option<ReloadEpoch>) -> HashMap<String, V> {
+        match (self.endpoints.remove(endpoint), epoch) {
+            (Some((cached_epoch, entries)), Some(epoch)) if cached_epoch == epoch => entries,
             _ => HashMap::new(),
         }
     }
 
-    /// Without a usable `ReloadCount` nothing could ever invalidate the entry,
-    /// so it is not kept.
-    fn store(&mut self, endpoint: String, reload_count: Option<u64>, entries: HashMap<String, V>) {
-        let Some(reload_count) = reload_count else {
-            debug!("No usable ReloadCount, not caching unit details for {endpoint}");
+    /// Without a usable [`ReloadEpoch`] nothing could ever invalidate the
+    /// entry, so it is not kept.
+    fn store(&mut self, endpoint: String, epoch: Option<ReloadEpoch>, entries: HashMap<String, V>) {
+        let Some(epoch) = epoch else {
+            debug!("No usable reload epoch, not caching unit details for {endpoint}");
             return;
         };
         if self.endpoints.len() >= MAX_CACHED_ENDPOINTS {
             self.endpoints.clear();
         }
-        self.endpoints.insert(endpoint, (reload_count, entries));
+        self.endpoints.insert(endpoint, (epoch, entries));
     }
 }
 
@@ -770,6 +820,7 @@ pub async fn parse_metrics(
     Ok(UnitDiscovery {
         timer_names: timer_names.into_iter().collect(),
         reload_count,
+        units_load: UnitsLoad::Unknown,
         state_changes,
         nrestarts,
         status_errno,
@@ -919,10 +970,9 @@ pub async fn apply_unit_details(
     // unit holds its state (see `CachedService`), else over varlink
     // (sequential — PID 1 serves these one at a time).
     let service_max_age = Duration::from_secs(config.units.service_details_cache_max_age_secs);
-    let service_reload_count =
-        nonzero_reload_count(discovery.reload_count).filter(|_| !service_max_age.is_zero());
-    let mut known_services =
-        lock_cache(&SERVICE_DETAILS_CACHE).take(&cache_key, service_reload_count);
+    let epoch = reload_epoch(discovery.reload_count, discovery.units_load);
+    let service_epoch = epoch.filter(|_| !service_max_age.is_zero());
+    let mut known_services = lock_cache(&SERVICE_DETAILS_CACHE).take(&cache_key, service_epoch);
     let mut service_outputs: Vec<(String, crate::varlink::unit::ListOutput, Instant)> = Vec::new();
     let mut services_from_cache: u64 = 0;
     for name in &config.services {
@@ -1007,15 +1057,10 @@ pub async fn apply_unit_details(
             cached_services.insert(name, entry);
         }
     }
-    lock_cache(&SERVICE_DETAILS_CACHE).store(
-        cache_key.clone(),
-        service_reload_count,
-        cached_services,
-    );
+    lock_cache(&SERVICE_DETAILS_CACHE).store(cache_key.clone(), service_epoch, cached_services);
 
-    // Type= is re-read from disk on a reexec too, which leaves a count of 0 at 0.
-    let oneshot_reload_count = nonzero_reload_count(discovery.reload_count);
-    let known_types = lock_cache(&ONESHOT_TYPE_CACHE).take(&cache_key, oneshot_reload_count);
+    // Type= is re-read from disk on a reexec too, hence the epoch, not the count.
+    let known_types = lock_cache(&ONESHOT_TYPE_CACHE).take(&cache_key, epoch);
     let mut oneshot_types: HashMap<String, bool> = HashMap::new();
     for name in candidates {
         if let Some(is_oneshot) = known_types.get(&name) {
@@ -1026,18 +1071,13 @@ pub async fn apply_unit_details(
             oneshot_types.insert(name, crate::varlink_unit::is_oneshot(&output));
         }
     }
-    lock_cache(&ONESHOT_TYPE_CACHE).store(
-        cache_key.clone(),
-        oneshot_reload_count,
-        oneshot_types.clone(),
-    );
+    lock_cache(&ONESHOT_TYPE_CACHE).store(cache_key.clone(), epoch, oneshot_types.clone());
 
     // Timers need a second unit each — the one they trigger — for its state
     // change timestamps. That unit is often already in [services], which is
     // where the lookup cache earns its place. A timer whose two units have not
     // changed state since last cycle skips both lookups (see `CachedTimer`).
-    let timer_reload_count = nonzero_reload_count(discovery.reload_count);
-    let known_timers = lock_cache(&TIMER_STATS_CACHE).take(&cache_key, timer_reload_count);
+    let known_timers = lock_cache(&TIMER_STATS_CACHE).take(&cache_key, epoch);
     let mut cached_timers: HashMap<String, CachedTimer> = HashMap::new();
     let mut timer_stats: HashMap<String, TimerStats> = HashMap::new();
     let mut timers_from_cache = 0;
@@ -1082,7 +1122,7 @@ pub async fn apply_unit_details(
         }
         timer_stats.insert(name, stats);
     }
-    lock_cache(&TIMER_STATS_CACHE).store(cache_key, timer_reload_count, cached_timers);
+    lock_cache(&TIMER_STATS_CACHE).store(cache_key, epoch, cached_timers);
 
     let fetch_elapsed_ms = fetch_start.elapsed().as_secs_f64() * 1000.0;
     debug!(
@@ -1177,12 +1217,27 @@ pub async fn get_unit_stats(
 }
 
 /// Async wrapper that can update unit stats when passed a locked struct.
+///
+/// `manager` is the same PID 1's `io.systemd.Manager` socket, asked for its
+/// `UnitsLoadTimestamp` (see `reload_epoch`) only once the metrics stream has
+/// finished. That ordering is what makes the pair a sound cache key: a
+/// timestamp read before the stream could predate a reexec the stream's
+/// `ReloadCount` of 0 already reflects, rebuilding last cycle's key and
+/// serving stale entries. So this is its own `Describe`, not the cycle's
+/// shared one, which the version and system state collectors may well have
+/// sent before the stream. It is only a cache key: a failed `Describe` leaves
+/// the caches on `ReloadCount` alone and never fails the collector.
 pub async fn update_unit_stats(
     config: Arc<crate::config::Config>,
     locked_machine_stats: Arc<RwLock<MachineStats>>,
     metrics: SharedMetrics,
+    manager: &crate::varlink::endpoint::VarlinkEndpoint,
 ) -> anyhow::Result<UnitDiscovery> {
-    let (units_stats, discovery) = get_unit_stats(&config, metrics).await?;
+    let (units_stats, mut discovery) = get_unit_stats(&config, metrics).await?;
+    match crate::varlink_system::describe_runtime(manager).await {
+        Ok(runtime) => discovery.units_load = UnitsLoad::from_runtime(&runtime),
+        Err(err) => debug!("No UnitsLoadTimestamp for the unit caches: {err:#}"),
+    }
     let mut machine_stats = locked_machine_stats.write().await;
     machine_stats.units = units_stats;
     Ok(discovery)
@@ -1228,6 +1283,82 @@ mod tests {
         server.await.expect("server");
     }
 
+    #[tokio::test]
+    async fn test_units_load_read_only_after_the_metrics_stream() {
+        // The ReloadCount comes from the stream, so UnitsLoadTimestamp must be
+        // read after it: a Describe answered first could predate a reexec the
+        // stream's count of 0 already reflects, rebuilding last cycle's key.
+        // The fake stream holds its reply back and records whether Describe
+        // has already been asked for by then.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let metrics_path = dir.path().join("metrics.sock");
+        let manager_path = dir.path().join("manager.sock");
+        let metrics_listener = tokio::net::UnixListener::bind(&metrics_path).expect("bind");
+        let manager_listener = tokio::net::UnixListener::bind(&manager_path).expect("bind");
+        let described = Arc::new(AtomicBool::new(false));
+
+        let describe_server = {
+            let described = Arc::clone(&described);
+            tokio::spawn(async move {
+                let (mut socket, _) = manager_listener.accept().await.expect("accept");
+                described.store(true, Ordering::SeqCst);
+                let mut request = vec![0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await;
+                tokio::io::AsyncWriteExt::write_all(
+                    &mut socket,
+                    b"{\"parameters\":{\"runtime\":{\"UnitsLoadTimestamp\":{\"realtime\":42,\"monotonic\":1}}}}\0",
+                )
+                .await
+                .expect("write reply");
+            })
+        };
+        let metrics_server = {
+            let described = Arc::clone(&described);
+            tokio::spawn(async move {
+                let (mut socket, _) = metrics_listener.accept().await.expect("accept");
+                let mut request = vec![0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await;
+                // Long enough for a concurrently sent Describe to connect.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let early = described.load(Ordering::SeqCst);
+                tokio::io::AsyncWriteExt::write_all(
+                    &mut socket,
+                    b"{\"parameters\":{\"name\":\"io.systemd.Manager.ReloadCount\",\"value\":0}}\0",
+                )
+                .await
+                .expect("write reply");
+                early
+            })
+        };
+
+        let stats = Arc::new(RwLock::new(MachineStats::default()));
+        let discovery = tokio::time::timeout(
+            Duration::from_secs(5),
+            update_unit_stats(
+                Arc::new(crate::config::Config::default()),
+                stats,
+                shared_metrics(metrics_path.to_str().expect("utf-8 path").into()),
+                &manager_path.to_str().expect("utf-8 path").into(),
+            ),
+        )
+        .await
+        .expect("timed out")
+        .expect("unit stats");
+        assert!(
+            !metrics_server.await.expect("metrics server"),
+            "Describe was sent before the metrics stream finished"
+        );
+        describe_server.await.expect("describe server");
+        assert_eq!(discovery.reload_count, Some(0));
+        assert_eq!(discovery.units_load, UnitsLoad::At(42));
+    }
+
+    /// A cache key from the count alone, as when Describe is unavailable.
+    fn epoch(reload_count: u64) -> Option<ReloadEpoch> {
+        reload_epoch(Some(reload_count), UnitsLoad::Unknown)
+    }
+
     fn types(names: &[(&str, bool)]) -> HashMap<String, bool> {
         names
             .iter()
@@ -1238,9 +1369,9 @@ mod tests {
     #[test]
     fn test_oneshot_cache_hits_while_reload_count_holds() {
         let mut cache = ReloadCache::<bool>::default();
-        assert!(cache.take("host", Some(9)).is_empty());
-        cache.store("host".to_string(), Some(9), types(&[("a.service", true)]));
-        assert_eq!(cache.take("host", Some(9)), types(&[("a.service", true)]));
+        assert!(cache.take("host", epoch(9)).is_empty());
+        cache.store("host".to_string(), epoch(9), types(&[("a.service", true)]));
+        assert_eq!(cache.take("host", epoch(9)), types(&[("a.service", true)]));
     }
 
     #[test]
@@ -1249,8 +1380,8 @@ mod tests {
         // going backwards has to invalidate just the same.
         for next in [10, 0] {
             let mut cache = ReloadCache::<bool>::default();
-            cache.store("host".to_string(), Some(9), types(&[("a.service", true)]));
-            assert!(cache.take("host", Some(next)).is_empty());
+            cache.store("host".to_string(), epoch(9), types(&[("a.service", true)]));
+            assert!(cache.take("host", epoch(next)).is_empty());
         }
     }
 
@@ -1260,23 +1391,23 @@ mod tests {
         let mut cache = ReloadCache::<bool>::default();
         cache.store("host".to_string(), None, types(&[("a.service", true)]));
         assert!(cache.take("host", None).is_empty());
-        cache.store("host".to_string(), Some(1), types(&[("a.service", true)]));
+        cache.store("host".to_string(), epoch(1), types(&[("a.service", true)]));
         assert!(cache.take("host", None).is_empty());
     }
 
     #[test]
     fn test_oneshot_cache_keeps_endpoints_apart() {
         let mut cache = ReloadCache::<bool>::default();
-        cache.store("host".to_string(), Some(1), types(&[("a.service", true)]));
-        assert!(cache.take("machine", Some(1)).is_empty());
-        assert!(!cache.take("host", Some(1)).is_empty());
+        cache.store("host".to_string(), epoch(1), types(&[("a.service", true)]));
+        assert!(cache.take("machine", epoch(1)).is_empty());
+        assert!(!cache.take("host", epoch(1)).is_empty());
     }
 
     #[test]
     fn test_oneshot_cache_stays_bounded() {
         let mut cache = ReloadCache::<bool>::default();
         for leader in 0..MAX_CACHED_ENDPOINTS * 3 {
-            cache.store(format!("machine {leader}"), Some(1), HashMap::new());
+            cache.store(format!("machine {leader}"), epoch(1), HashMap::new());
             assert!(cache.endpoints.len() <= MAX_CACHED_ENDPOINTS);
         }
     }
@@ -1341,34 +1472,95 @@ mod tests {
         let mut cache = ReloadCache::<CachedTimer>::default();
         cache.store(
             "host".to_string(),
-            Some(3),
+            epoch(3),
             HashMap::from([("a.timer".to_string(), entry.clone())]),
         );
-        assert!(cache.take("host", Some(4)).is_empty());
+        assert!(cache.take("host", epoch(4)).is_empty());
         cache.store(
             "host".to_string(),
-            Some(4),
+            epoch(4),
             HashMap::from([("a.timer".to_string(), entry.clone())]),
         );
-        assert_eq!(cache.take("host", Some(4)).get("a.timer"), Some(&entry));
+        assert_eq!(cache.take("host", epoch(4)).get("a.timer"), Some(&entry));
     }
 
     #[test]
-    fn test_timer_cache_skipped_at_reload_count_zero() {
+    fn test_timer_cache_skipped_at_reload_count_zero_without_describe() {
         // A daemon-reexec from ReloadCount 0 leaves it at 0 and keeps both
-        // StateChangeTimestamps, yet redraws RandomizedDelaySec.
+        // StateChangeTimestamps, yet redraws RandomizedDelaySec. Without
+        // Describe nothing else would tell the two apart.
         let state = changes(&[("a.timer", 100), ("a.service", 90)]);
         let entry = CachedTimer::new("a.timer", "a.service", &state, timer_stats(100))
             .expect("both timestamps present");
         let mut cache = ReloadCache::<CachedTimer>::default();
         cache.store(
             "host".to_string(),
-            nonzero_reload_count(Some(0)),
+            epoch(0),
             HashMap::from([("a.timer".to_string(), entry.clone())]),
         );
-        assert!(cache.take("host", nonzero_reload_count(Some(0))).is_empty());
-        assert_eq!(nonzero_reload_count(Some(1)), Some(1));
-        assert_eq!(nonzero_reload_count(None), None);
+        assert!(cache.take("host", epoch(0)).is_empty());
+        assert_eq!(reload_epoch(None, UnitsLoad::NeverReloaded), None);
+        assert_eq!(reload_epoch(None, UnitsLoad::At(5)), None);
+    }
+
+    #[test]
+    fn test_reload_epoch_caches_from_boot_and_sees_every_reexec() {
+        // The sequence observed from systemd 263's Describe: a fresh boot
+        // reports no UnitsLoadTimestamp, and every reload and reexec after it
+        // sets a new one, while a reexec drops ReloadCount back to 0.
+        let boot = reload_epoch(Some(0), UnitsLoad::NeverReloaded);
+        let reexec_from_boot = reload_epoch(Some(0), UnitsLoad::At(1_000));
+        let reload = reload_epoch(Some(1), UnitsLoad::At(2_000));
+        let reexec = reload_epoch(Some(0), UnitsLoad::At(3_000));
+        let reexec_again = reload_epoch(Some(0), UnitsLoad::At(4_000));
+        let steps = [boot, reexec_from_boot, reload, reexec, reexec_again];
+        // A host that never reloads since boot is cached all the same.
+        assert!(steps.iter().all(Option::is_some));
+        // ...and no step can be mistaken for the one before it.
+        for pair in steps.windows(2) {
+            assert_ne!(pair[0], pair[1]);
+        }
+
+        let mut cache = ReloadCache::<bool>::default();
+        cache.store("host".to_string(), boot, types(&[("a.service", true)]));
+        assert_eq!(cache.take("host", boot), types(&[("a.service", true)]));
+        cache.store("host".to_string(), boot, types(&[("a.service", true)]));
+        assert!(cache.take("host", reexec_from_boot).is_empty());
+    }
+
+    #[test]
+    fn test_reload_epoch_describe_coming_and_going_invalidates() {
+        // Describe failing for a cycle falls back to the count alone; that
+        // key must not match one built with Describe, either way round, or a
+        // reexec hidden behind the failed cycle could go unseen.
+        let with_describe = reload_epoch(Some(3), UnitsLoad::At(1_000));
+        let without = reload_epoch(Some(3), UnitsLoad::Unknown);
+        assert!(without.is_some());
+        assert_ne!(with_describe, without);
+        assert_ne!(
+            reload_epoch(Some(3), UnitsLoad::NeverReloaded),
+            reload_epoch(Some(3), UnitsLoad::Unknown)
+        );
+    }
+
+    #[test]
+    fn test_units_load_from_runtime() {
+        let runtime = |ts: Option<u64>| crate::varlink::manager::ManagerRuntime {
+            version: None,
+            system_state: None,
+            units_load_timestamp: ts.map(|realtime| crate::varlink::unit::Timestamp {
+                realtime: Some(realtime),
+                monotonic: Some(1),
+            }),
+        };
+        assert_eq!(
+            UnitsLoad::from_runtime(&runtime(None)),
+            UnitsLoad::NeverReloaded
+        );
+        assert_eq!(
+            UnitsLoad::from_runtime(&runtime(Some(42))),
+            UnitsLoad::At(42)
+        );
     }
 
     fn service_reply() -> crate::varlink::unit::ListOutput {
@@ -1433,14 +1625,12 @@ mod tests {
             )])
         };
         let mut cache = ReloadCache::<CachedService>::default();
-        cache.store("host".to_string(), nonzero_reload_count(Some(3)), entry());
-        assert!(cache
-            .take("host", nonzero_reload_count(Some(3)))
-            .contains_key("a.service"));
-        cache.store("host".to_string(), nonzero_reload_count(Some(3)), entry());
-        assert!(cache.take("host", nonzero_reload_count(Some(4))).is_empty());
-        cache.store("host".to_string(), nonzero_reload_count(Some(0)), entry());
-        assert!(cache.take("host", nonzero_reload_count(Some(0))).is_empty());
+        cache.store("host".to_string(), epoch(3), entry());
+        assert!(cache.take("host", epoch(3)).contains_key("a.service"));
+        cache.store("host".to_string(), epoch(3), entry());
+        assert!(cache.take("host", epoch(4)).is_empty());
+        cache.store("host".to_string(), epoch(0), entry());
+        assert!(cache.take("host", epoch(0)).is_empty());
     }
 
     #[test]

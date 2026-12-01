@@ -584,6 +584,7 @@ pub async fn stat_collector(
                         Arc::clone(&config_clone),
                         stats_clone.clone(),
                         metrics,
+                        &crate::varlink_unit::MANAGER_SOCKET_PATH.into(),
                     )
                     .await
                     {
