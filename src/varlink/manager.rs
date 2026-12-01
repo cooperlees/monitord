@@ -32,6 +32,10 @@ pub struct ManagerRuntime {
     /// Overall system state, e.g. "running" or "degraded".
     #[serde(rename = "SystemState")]
     pub system_state: Option<String>,
+    /// When PID 1 last re-read its units: set by every daemon-reload and
+    /// daemon-reexec, and absent until the first of either since boot.
+    #[serde(rename = "UnitsLoadTimestamp")]
+    pub units_load_timestamp: Option<crate::varlink::unit::Timestamp>,
 }
 
 /// Errors that can occur in the io.systemd.Manager interface.

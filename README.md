@@ -235,7 +235,8 @@ state_stats_time_in_state = true
 ignore_inactive_oneshot_services = true
 # Varlink only: reuse each [services] unit's io.systemd.Unit.List reply for up
 # to this many seconds. It is refetched sooner when the unit changes state or
-# systemd reloads; cgroup counters are still read every cycle. 0 disables.
+# systemd reloads or reexecs; cgroup counters are still read every cycle.
+# 0 disables.
 service_details_cache_max_age_secs = 300
 
 # Filter what services you want collect state stats for

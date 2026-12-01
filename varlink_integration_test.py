@@ -23,6 +23,7 @@ import json
 import subprocess
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -1363,15 +1364,21 @@ def summarize_cycles(label: str, cycles: list[dict[str, float]]) -> tuple[float,
     return calls, ms
 
 
+def service_cache_daemon_conf(container: str) -> str:
+    """The varlink CI config in daemon mode, one cycle a second."""
+    base = re.sub(r"(?m)^daemon = false$", "daemon = true", docker_exec(container, "cat", VARLINK_CONF))
+    base = re.sub(r"(?m)^daemon_stats_refresh_secs = .*$", "daemon_stats_refresh_secs = 1", base)
+    if "daemon = true" not in base or "service_details_cache_max_age_secs" not in base:
+        raise SystemExit("FAIL: could not derive the service cache daemon config")
+    return base
+
+
 def assert_service_details_cache(container: str) -> None:
     step("Asserting the [services] Unit.List cache cuts PID 1 calls (#244)")
     # Daemon mode, cache on (stock max age) against off (max age 0). Cycle 1
     # fetches everything either way; after that a cached run must answer the
     # [services] entries from the cache and make fewer Unit.List calls.
-    base = re.sub(r"(?m)^daemon = false$", "daemon = true", docker_exec(container, "cat", VARLINK_CONF))
-    base = re.sub(r"(?m)^daemon_stats_refresh_secs = .*$", "daemon_stats_refresh_secs = 1", base)
-    if "daemon = true" not in base or "service_details_cache_max_age_secs" not in base:
-        raise SystemExit("FAIL: could not derive the service cache daemon config")
+    base = service_cache_daemon_conf(container)
     off_conf = re.sub(
         r"(?m)^service_details_cache_max_age_secs = .*$",
         "service_details_cache_max_age_secs = 0",
@@ -1401,6 +1408,65 @@ def assert_service_details_cache(container: str) -> None:
         f"PASS: steady state Unit.List/cycle {off_calls:.2f} -> {on_calls:.2f}, "
         f"PID 1 wait {off_ms:.2f}ms -> {on_ms:.2f}ms per cycle"
     )
+
+
+def manager_reload_epoch(container: str) -> tuple[int, Optional[int]]:
+    """PID 1's ReloadCount and realtime UnitsLoadTimestamp (None until the
+    first daemon-reload or daemon-reexec since boot)."""
+    reply = json.loads(
+        docker_exec(container, "varlinkctl", "call", MANAGER_SOCKET, "io.systemd.Manager.Describe", "{}")
+    )
+    runtime = reply["runtime"]
+    return runtime["ReloadCount"], (runtime.get("UnitsLoadTimestamp") or {}).get("realtime")
+
+
+def cache_recovers_after_miss(hits: Sequence[float]) -> bool:
+    """Past the cold first cycle: at least one full-miss cycle (the event),
+    and every cycle after the last miss hits, with at least one such cycle."""
+    warm = list(hits[1:])
+    misses = [i for i, hit in enumerate(warm) if not hit]
+    return bool(misses) and misses[-1] < len(warm) - 1
+
+
+def assert_reload_epoch_cache(container: str) -> None:
+    step("Asserting the unit caches hold at ReloadCount 0 and see every reexec")
+    # A daemon-reexec resets ReloadCount to 0, the same value a host has from
+    # boot until its first reload. Keyed on the count alone the caches had to
+    # skip 0 entirely, so a host that never reloaded ran uncached for good.
+    # UnitsLoadTimestamp from Manager.Describe moves on every reload and
+    # reexec, so 0 is now cacheable and a reexec from 0 still invalidates.
+    base = service_cache_daemon_conf(container)
+    docker_exec(container, "systemctl", "daemon-reexec")
+    count, units_load = manager_reload_epoch(container)
+    if count != 0 or units_load is None:
+        raise SystemExit(
+            f"FAIL: after daemon-reexec PID 1 has ReloadCount {count}, "
+            f"UnitsLoadTimestamp {units_load}; want 0 and a timestamp"
+        )
+    print(f"PID 1 at ReloadCount 0, UnitsLoadTimestamp {units_load}")
+
+    settled = run_daemon_cycles(container, base)
+    summarize_cycles("ReloadCount 0", settled)
+    if len(settled) < 3 or not all(c["varlink_service_cache_hits"] for c in settled[1:]):
+        raise SystemExit("FAIL: ReloadCount 0: a cycle past the first had no service cache hits")
+    print("PASS: services served from the cache at ReloadCount 0")
+
+    # Reexec again mid-run: the count stays 0, so only UnitsLoadTimestamp can
+    # tell. The cycle that sees it must miss entirely, later ones hit again.
+    reexec = threading.Timer(
+        5, lambda: subprocess.run(["docker", "exec", container, "systemctl", "daemon-reexec"])
+    )
+    reexec.start()
+    try:
+        across = run_daemon_cycles(container, base, seconds=10)
+    finally:
+        reexec.join()
+    summarize_cycles("reexec mid-run", across)
+    if not cache_recovers_after_miss([c["varlink_service_cache_hits"] for c in across]):
+        raise SystemExit(
+            "FAIL: reexec mid-run: want a full-miss cycle at the reexec, then hits again"
+        )
+    print("PASS: a reexec from ReloadCount 0 invalidated the caches, which then refilled")
 
 
 def assert_connector_caching(container: str) -> None:
@@ -1800,6 +1866,7 @@ def main() -> None:
     assert_capability_matrix(args.container, repo)
     assert_connector_caching(args.container)
     assert_service_details_cache(args.container)
+    assert_reload_epoch_cache(args.container)
     assert_report_socket(args.container, repo)
     assert_report_collector(args.container, repo)
     print(

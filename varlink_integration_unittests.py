@@ -242,6 +242,20 @@ class DiffOutputsTest(unittest.TestCase):
             )
 
 
+class CacheRecoversAfterMissTest(unittest.TestCase):
+    def test_miss_then_hits(self) -> None:
+        self.assertTrue(vit.cache_recovers_after_miss([0, 4, 4, 0, 4, 4]))
+
+    def test_cold_first_cycle_is_not_the_miss(self) -> None:
+        self.assertFalse(vit.cache_recovers_after_miss([0, 4, 4, 4]))
+
+    def test_miss_on_last_cycle_has_not_recovered(self) -> None:
+        self.assertFalse(vit.cache_recovers_after_miss([0, 4, 4, 0]))
+
+    def test_never_hitting_fails(self) -> None:
+        self.assertFalse(vit.cache_recovers_after_miss([0, 0, 0, 0]))
+
+
 class EnumeratedVerifyUnitsTest(unittest.TestCase):
     LOG_LINE = (
         "D0918 12:00:00.000000 1 verify.rs:123] "

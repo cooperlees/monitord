@@ -435,11 +435,16 @@ pub async fn stat_collector(
         // Making it deterministic would mean holding the units collector until
         // this resolves, which would put the collector that gates the cycle
         // behind an unrelated socket.
-        let manager_describe = config.use_varlink(&[config.system_state.varlink]).then(|| {
-            crate::varlink_system::shared_describe(
-                crate::varlink_system::MANAGER_SOCKET_PATH.into(),
-            )
-        });
+        //
+        // The units collector reads it too, for the UnitsLoadTimestamp its
+        // caches are keyed on, so it is built whenever either side may use it.
+        // Lazy, so a cycle where neither does sends nothing.
+        let pid1_describe = crate::varlink_system::shared_describe(
+            crate::varlink_system::MANAGER_SOCKET_PATH.into(),
+        );
+        let manager_describe = config
+            .use_varlink(&[config.system_state.varlink])
+            .then(|| pid1_describe.clone());
 
         // Likewise one io.systemd.Metrics.List per cycle: units and verify both
         // read it, and a second stream would make PID 1 walk every unit again.
@@ -577,6 +582,7 @@ pub async fn stat_collector(
             let dbus_cell = Arc::clone(&dbus_cell);
             let stats_clone = locked_machine_stats.clone();
             let metrics = manager_metrics.clone();
+            let describe = pid1_describe.clone();
             let no_fallback = config.varlink.no_fallback;
             spawn_timed(&mut join_set, "units", collect_start_time, async move {
                 if config_clone.use_varlink(&[config_clone.units.varlink]) {
@@ -584,6 +590,7 @@ pub async fn stat_collector(
                         Arc::clone(&config_clone),
                         stats_clone.clone(),
                         metrics,
+                        Some(describe),
                     )
                     .await
                     {
