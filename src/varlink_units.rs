@@ -441,7 +441,7 @@ pub struct UnitDiscovery {
     /// `io.systemd.Manager.ReloadCount`, which invalidates every reload cache.
     pub reload_count: Option<u64>,
     /// `UnitsLoadTimestamp` from `Manager.Describe`, the other half of the
-    /// reload cache key (see [`ReloadEpoch`]). Filled in by `update_unit_stats`.
+    /// reload cache key (see `ReloadEpoch`). Filled in by `update_unit_stats`.
     pub units_load: UnitsLoad,
     /// Realtime `StateChangeTimestamp` of every unit in the stream, which says
     /// whether a cached timer is still current.
@@ -1220,7 +1220,7 @@ pub async fn get_unit_stats(
 ///
 /// `describe` is the cycle's shared `Manager.Describe` for the same PID 1,
 /// read after the metrics stream for its `UnitsLoadTimestamp` (see
-/// [`reload_epoch`]). It is only a cache key: a failed or missing Describe
+/// `reload_epoch`). It is only a cache key: a failed or missing Describe
 /// leaves the caches on the `ReloadCount` alone, never fails the collector.
 pub async fn update_unit_stats(
     config: Arc<crate::config::Config>,
