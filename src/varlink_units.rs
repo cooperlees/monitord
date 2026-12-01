@@ -1218,22 +1218,25 @@ pub async fn get_unit_stats(
 
 /// Async wrapper that can update unit stats when passed a locked struct.
 ///
-/// `describe` is the cycle's shared `Manager.Describe` for the same PID 1,
-/// read after the metrics stream for its `UnitsLoadTimestamp` (see
-/// `reload_epoch`). It is only a cache key: a failed or missing Describe
-/// leaves the caches on the `ReloadCount` alone, never fails the collector.
+/// `manager` is the same PID 1's `io.systemd.Manager` socket, asked for its
+/// `UnitsLoadTimestamp` (see `reload_epoch`) only once the metrics stream has
+/// finished. That ordering is what makes the pair a sound cache key: a
+/// timestamp read before the stream could predate a reexec the stream's
+/// `ReloadCount` of 0 already reflects, rebuilding last cycle's key and
+/// serving stale entries. So this is its own `Describe`, not the cycle's
+/// shared one, which the version and system state collectors may well have
+/// sent before the stream. It is only a cache key: a failed `Describe` leaves
+/// the caches on `ReloadCount` alone and never fails the collector.
 pub async fn update_unit_stats(
     config: Arc<crate::config::Config>,
     locked_machine_stats: Arc<RwLock<MachineStats>>,
     metrics: SharedMetrics,
-    describe: Option<crate::varlink_system::SharedDescribe>,
+    manager: &crate::varlink::endpoint::VarlinkEndpoint,
 ) -> anyhow::Result<UnitDiscovery> {
     let (units_stats, mut discovery) = get_unit_stats(&config, metrics).await?;
-    if let Some(describe) = describe {
-        match crate::varlink_system::describe(describe).await {
-            Ok(runtime) => discovery.units_load = UnitsLoad::from_runtime(&runtime),
-            Err(err) => debug!("No UnitsLoadTimestamp for the unit caches: {err:#}"),
-        }
+    match crate::varlink_system::describe_runtime(manager).await {
+        Ok(runtime) => discovery.units_load = UnitsLoad::from_runtime(&runtime),
+        Err(err) => debug!("No UnitsLoadTimestamp for the unit caches: {err:#}"),
     }
     let mut machine_stats = locked_machine_stats.write().await;
     machine_stats.units = units_stats;
@@ -1278,6 +1281,77 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert!(Arc::ptr_eq(&first, &second));
         server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn test_units_load_read_only_after_the_metrics_stream() {
+        // The ReloadCount comes from the stream, so UnitsLoadTimestamp must be
+        // read after it: a Describe answered first could predate a reexec the
+        // stream's count of 0 already reflects, rebuilding last cycle's key.
+        // The fake stream holds its reply back and records whether Describe
+        // has already been asked for by then.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let metrics_path = dir.path().join("metrics.sock");
+        let manager_path = dir.path().join("manager.sock");
+        let metrics_listener = tokio::net::UnixListener::bind(&metrics_path).expect("bind");
+        let manager_listener = tokio::net::UnixListener::bind(&manager_path).expect("bind");
+        let described = Arc::new(AtomicBool::new(false));
+
+        let describe_server = {
+            let described = Arc::clone(&described);
+            tokio::spawn(async move {
+                let (mut socket, _) = manager_listener.accept().await.expect("accept");
+                described.store(true, Ordering::SeqCst);
+                let mut request = vec![0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await;
+                tokio::io::AsyncWriteExt::write_all(
+                    &mut socket,
+                    b"{\"parameters\":{\"runtime\":{\"UnitsLoadTimestamp\":{\"realtime\":42,\"monotonic\":1}}}}\0",
+                )
+                .await
+                .expect("write reply");
+            })
+        };
+        let metrics_server = {
+            let described = Arc::clone(&described);
+            tokio::spawn(async move {
+                let (mut socket, _) = metrics_listener.accept().await.expect("accept");
+                let mut request = vec![0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await;
+                // Long enough for a concurrently sent Describe to connect.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let early = described.load(Ordering::SeqCst);
+                tokio::io::AsyncWriteExt::write_all(
+                    &mut socket,
+                    b"{\"parameters\":{\"name\":\"io.systemd.Manager.ReloadCount\",\"value\":0}}\0",
+                )
+                .await
+                .expect("write reply");
+                early
+            })
+        };
+
+        let stats = Arc::new(RwLock::new(MachineStats::default()));
+        let discovery = tokio::time::timeout(
+            Duration::from_secs(5),
+            update_unit_stats(
+                Arc::new(crate::config::Config::default()),
+                stats,
+                shared_metrics(metrics_path.to_str().expect("utf-8 path").into()),
+                &manager_path.to_str().expect("utf-8 path").into(),
+            ),
+        )
+        .await
+        .expect("timed out")
+        .expect("unit stats");
+        assert!(
+            !metrics_server.await.expect("metrics server"),
+            "Describe was sent before the metrics stream finished"
+        );
+        describe_server.await.expect("describe server");
+        assert_eq!(discovery.reload_count, Some(0));
+        assert_eq!(discovery.units_load, UnitsLoad::At(42));
     }
 
     /// A cache key from the count alone, as when Describe is unavailable.

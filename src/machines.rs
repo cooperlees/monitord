@@ -454,14 +454,11 @@ pub async fn update_machines_stats(
 
         // One Describe per container, shared by its version and system state
         // collectors, against the container's PID 1 varlink socket.
-        // The units collector reads it too, for the UnitsLoadTimestamp its
-        // caches are keyed on. Lazy, so nothing is sent unless one awaits it.
-        let pid1_describe = machine_endpoint(&connector, MachineSocket::Manager)
-            .map(|endpoint| endpoint.map(crate::varlink_system::shared_describe));
         let manager_describe = config
             .use_varlink(&[config.system_state.varlink])
-            .then(|| clone_describe(&pid1_describe))
-            .flatten();
+            .then(|| machine_endpoint(&connector, MachineSocket::Manager))
+            .flatten()
+            .map(|endpoint| endpoint.map(crate::varlink_system::shared_describe));
 
         if config.system_state.enabled {
             let sdc_clone = sdc.clone();
@@ -555,15 +552,12 @@ pub async fn update_machines_stats(
                     Some(metrics.and_then(|metrics| manager.map(|manager| (metrics, manager))))
                 })
                 .flatten();
-            // A connector error already fails `endpoints`, so only Ok matters.
-            let describe = clone_describe(&pid1_describe).and_then(Result::ok);
             join_set.spawn(async move {
                 if let Some(endpoints) = endpoints {
                     match collect_container_units_varlink(
                         &config_clone,
                         &stats_clone,
                         endpoints,
-                        describe,
                         &container_root,
                     )
                     .await
@@ -662,7 +656,6 @@ async fn collect_container_units_varlink(
     config: &Arc<crate::config::Config>,
     stats: &Arc<RwLock<MachineStats>>,
     endpoints: anyhow::Result<(VarlinkEndpoint, VarlinkEndpoint)>,
-    describe: Option<crate::varlink_system::SharedDescribe>,
     container_root: &str,
 ) -> anyhow::Result<()> {
     let (metrics, manager) = endpoints?;
@@ -670,7 +663,7 @@ async fn collect_container_units_varlink(
         Arc::clone(config),
         stats.clone(),
         crate::varlink_units::shared_metrics(metrics),
-        describe,
+        &manager,
     )
     .await?;
     crate::varlink_units::apply_unit_details(&manager, stats, config, container_root, &discovery)
