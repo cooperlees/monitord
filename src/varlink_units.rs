@@ -553,6 +553,14 @@ struct ReloadEpoch {
 /// count of 0 is as good a key as any other, which matters because a host that
 /// never reloads after boot would otherwise run uncached until it does. Without
 /// Describe (Unknown) the old rule stands: a count of 0 can't be trusted.
+///
+/// Version dependency: `NeverReloaded` trusts that an absent field means PID 1
+/// really has not reloaded, which only holds where Describe can send it. It is
+/// in the `io.systemd.Manager` IDL from v259 (checked against 259.9), and this
+/// path needs v260+ for the metrics stream and v261+ for `Unit.List` contexts,
+/// so every PID 1 that gets here has it. If this path is ever backported below
+/// the field's introduction, gate `NeverReloaded` on the systemd version (treat
+/// it as `Unknown`), or a reexec from 0 on a field-less PID 1 would go unseen.
 fn reload_epoch(reload_count: Option<u64>, units_load: UnitsLoad) -> Option<ReloadEpoch> {
     let reload_count = reload_count?;
     if reload_count == 0 && units_load == UnitsLoad::Unknown {
