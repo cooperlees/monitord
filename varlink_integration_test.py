@@ -1202,7 +1202,7 @@ def shipped_unit_properties(repo: Path) -> list[str]:
     Everything in the shipped [Service] section except what each run sets
     itself, so the capability runs below exercise the real deployment shape
     (NoNewPrivileges=yes, ProtectSystem=strict, ...) plus the documented
-    AmbientCapabilities= drop-in.
+    drop-in (MACHINES_DROP_IN).
     """
     args: list[str] = []
     section = ""
@@ -1220,12 +1220,25 @@ def shipped_unit_properties(repo: Path) -> list[str]:
 CAPS_USER = "monitord-ci"
 CAPS_CONF = "/run/monitord-caps-ci.conf"
 REPORT_USER = "monitord-report-ci"
+# What the README "Permissions" drop-ins relax on top of the capabilities. Keep
+# the two in sync: this is what proves the documented drop-ins are enough.
+MACHINES_DROP_IN = {
+    "": [],
+    "CAP_SYS_PTRACE": ["PrivateUsers=no"],
+    "CAP_SYS_PTRACE CAP_SYS_ADMIN": [
+        "PrivateUsers=no",
+        "RestrictNamespaces=",
+        "RestrictNamespaces=pid",
+        "SystemCallFilter=capset",
+    ],
+}
 
 
 def run_monitord_as_user(
     container: str, repo: Path, caps: str
 ) -> tuple[Stats, str]:
     """Run the varlink config as an unprivileged user with only `caps`."""
+    drop_in = [arg for line in MACHINES_DROP_IN[caps] for arg in ("-p", line)]
     result = subprocess.run(
         [
             "docker", "exec", container,
@@ -1234,6 +1247,7 @@ def run_monitord_as_user(
             *shipped_unit_properties(repo),
             "-p", f"AmbientCapabilities={caps}",
             "-p", f"CapabilityBoundingSet={caps}",
+            *drop_in,
             f"{CONTAINER_TARGET_DIR}/release/monitord", "-c", CAPS_CONF, "-l", "debug",
         ],
         capture_output=True,

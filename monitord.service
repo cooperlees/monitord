@@ -1,30 +1,71 @@
 [Unit]
 Description=monitord - systemd health metrics collector
-Documentation=https://github.com/cooperlees/monitord
+Documentation=https://github.com/cooperlees/monitord#security-hardening
 After=dbus.socket
 Requires=dbus.socket
 
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/monitord -c /etc/monitord.conf
-# Run as a dedicated user for least privilege
-# Create with: useradd --system --no-create-home monitord
+# Create it with: useradd --system --no-create-home monitord
+# Not DynamicUser=: dbus-daemon can't look up such users and drops them.
 User=monitord
 Group=monitord
+# /run/monitord holds the boot blame cache. Preserve it, as systemd would
+# otherwise delete it after every timer run and the cache would never be used.
 RuntimeDirectory=monitord
 RuntimeDirectoryMode=0750
-# Only needed if you collect from machines/containers (see README Permissions):
-# CAP_SYS_PTRACE reaches machines via /proc/<leader_pid>/root. CAP_SYS_ADMIN
-# joins their PID namespace and is only needed with varlink enabled for
-# machines; for D-Bus machine collection CAP_SYS_PTRACE alone is enough.
-#AmbientCapabilities=CAP_SYS_PTRACE CAP_SYS_ADMIN
-#CapabilityBoundingSet=CAP_SYS_PTRACE CAP_SYS_ADMIN
+RuntimeDirectoryPreserve=yes
 
-# Hardening
-ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
+# Hardening. Every option, and the ones left out on purpose, is explained in
+# the README's "Security hardening" section.
+
+# Host stats need no privileges. Collecting from machines/containers does: see
+# "Permissions" in the README for the drop-in.
+CapabilityBoundingSet=
 NoNewPrivileges=yes
-ProtectKernelTunables=yes
-ProtectControlGroups=yes
+PrivateUsers=yes
 RestrictSUIDSGID=yes
+
+# Filesystem. PrivateTmp= is also required for [verify] to work with
+# ProtectSystem=strict: systemd-analyze needs a writable temp dir.
+# ProtectHome= is read-only, not yes, so [verify] can still see binaries that
+# units run from /home.
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+UMask=0077
+
+# Kernel and host. No ProtectProc=, ProcSubset= or PrivatePIDs=: they hide or
+# replace the /proc/1 that the pid1 stats come from.
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+
+# Process
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+PrivateIPC=yes
+RemoveIPC=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+
+# D-Bus and varlink are local sockets, so no IP networking at all. No
+# PrivateNetwork=: it hides the interfaces networkd stats are matched against.
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+
+# System calls. To list a group: systemd-analyze syscall-filter @system-service
+# Only the CPU's native ABI, so 32-bit calls can't be used to dodge the filter.
+SystemCallArchitectures=native
+# Allow only the calls normal services need ...
+SystemCallFilter=@system-service
+# ... minus those for privileged work (changing users or capabilities, chown)
+# and for changing resource limits, priorities or CPU affinity.
+SystemCallFilter=~@privileged @resources
+# Fail a blocked call with "Operation not permitted" instead of killing us.
+SystemCallErrorNumber=EPERM

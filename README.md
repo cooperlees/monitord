@@ -348,9 +348,61 @@ enabled = false
 
 When using the provided `monitord.service`, systemd creates `/run/monitord` via
 `RuntimeDirectory=monitord` and assigns ownership to the configured service `User`/`Group`.
+It is preserved between timer runs (`RuntimeDirectoryPreserve=yes`) so the cache gets reused. With
+that unit don't set `cache_dir` to `/tmp`: `PrivateTmp=yes` empties it after every run.
 If you run monitord another way and use the default `cache_dir` (`/run/monitord`), ensure the
 directory exists and is writable by the monitord process user so boot cache files can be created.
 Alternatively, set `cache_dir` to a location like `/tmp` that is always writable.
+
+## Security hardening
+
+The shipped [monitord.service](monitord.service) is sandboxed. `systemd-analyze security`
+scores it **0.9 (SAFE)**, down from 7.8 before (lower is better). Tested on systemd 255,
+261 and Fedora Rawhide. It runs as a `monitord` user, which has to exist or the service won't start:
+
+```bash
+useradd --system --no-create-home monitord
+```
+
+### What is enabled
+
+| Option | What it does | Why it is safe here |
+|---|---|---|
+| `User=monitord` | Runs as its own unprivileged user. | Host stats need no privileges. |
+| `CapabilityBoundingSet=` (empty) | No process in the service can ever hold a capability. | Only machine collection needs any (see [Permissions](#permissions)). |
+| `NoNewPrivileges=yes` | setuid/setgid binaries and file capabilities give nothing. | The only thing executed is `systemd-analyze`, for `[verify]`. |
+| `PrivateUsers=yes` | Own user namespace, so no privileges over host processes. | No capabilities are used. The machine drop-ins turn it off. |
+| `RestrictSUIDSGID=yes` | Can't create setuid/setgid files. | Never does. |
+| `ProtectSystem=strict` | The whole filesystem is read-only except `/dev`, `/proc`, `/sys` and `RuntimeDirectory=`. | Only the boot blame cache is written, to `/run/monitord`. |
+| `ProtectHome=read-only` | `/home`, `/root` and `/run/user` are read-only. | `yes` would hide binaries that units run from `/home`, and `[verify]` would report those units as broken. |
+| `PrivateTmp=yes` | Own `/tmp` and `/var/tmp`. | **Required** with `ProtectSystem=strict` for `[verify]`: without a writable temp dir `systemd-analyze` exits before checking anything. |
+| `PrivateDevices=yes` | Only pseudo devices such as `/dev/null`. | No device access needed. |
+| `UMask=0077` | New files are private to the service. | Only it reads the cache. |
+| `ProtectClock=yes` | Can't set the clock. | Only reads it. |
+| `ProtectControlGroups=yes` | `/sys/fs/cgroup` is read-only. | Service stats only read it. |
+| `ProtectHostname=yes` | Can't change the hostname. | Never does. |
+| `ProtectKernelLogs=yes`, `ProtectKernelModules=yes`, `ProtectKernelTunables=yes` | No kernel log or module loading; `/proc/sys` and `/sys` are read-only. | Only reads `boot_id`, `meminfo` and interface indexes. |
+| `LockPersonality=yes`, `RestrictRealtime=yes`, `PrivateIPC=yes`, `RemoveIPC=yes` | No execution domain changes, realtime scheduling or shared SysV IPC. | None are used. |
+| `MemoryDenyWriteExecute=yes` | No memory that is both writable and executable. | No JIT. |
+| `RestrictNamespaces=yes` | Can't create or join namespaces. | Only machine collection over varlink does. |
+| `RestrictAddressFamilies=AF_UNIX`, `IPAddressDeny=any` | No IP, netlink or raw sockets, and no IP traffic. | D-Bus and varlink are local sockets. A `tcp:` `dbus_address` needs both relaxed. |
+| `SystemCallArchitectures=native` | No 32-bit syscalls. | Everything run is native. |
+| `SystemCallFilter=@system-service`, minus `@privileged @resources` | Syscall allowlist for normal services. `SystemCallErrorNumber=EPERM` returns an error instead of killing the process. | No blocked call is needed for host collection. |
+
+### What is left out, and why
+
+| Option | Why |
+|---|---|
+| `ProtectProc=` | Hides `/proc/1`, so all `pid1.*` stats vanish. `invisible` is an option with `[pid1]` disabled. |
+| `PrivatePIDs=yes` | Breaks silently: PID 1 becomes monitord, so `pid1.*` describes the wrong process. |
+| `ProcSubset=pid` | Hides `boot_id`, so the boot blame cache never works. |
+| `PrivateNetwork=yes` | Hides the host's interfaces, so networkd stats lose their interface names unless they are collected over varlink. |
+| `ProtectHome=yes` or `tmpfs`, `NoExecPaths=/` | Causes false `[verify]` failures for units with binaries in `/home` or (`NoExecPaths=`) outside `/usr`. |
+| `DynamicUser=yes` | Works with dbus-broker, but `dbus-daemon` can't look up dynamic users, so every D-Bus collector fails there. |
+| `RestrictFileSystems=` | A service using it failed to start (`Failed to create inner BPF map`) on systemd 261 with Linux 7.3. |
+
+Collecting from machines needs capabilities and some of the sandbox relaxed. The
+drop-ins are in [Permissions](#permissions) and score 1.4 (D-Bus) and 1.9 (varlink).
 
 ## systemd-report integration
 
@@ -443,12 +495,34 @@ if you don't monitor machines. When running as a non-root user (like the shipped
 | D-Bus (the default, or `[machines] varlink = false`) | `CAP_SYS_PTRACE` |
 | varlink (`[varlink] enabled = true` and `[machines] varlink = true`) | `CAP_SYS_PTRACE` + `CAP_SYS_ADMIN` |
 
+The shipped `monitord.service` grants neither, so it collects host stats only. It
+still tries to connect to any containers and logs a `Permission denied` error for
+each: set `enabled = false` in `[machines]` to turn that off. To collect them, add one
+of these drop-ins. Both also turn off `PrivateUsers=`, as capabilities inside a private
+user namespace don't apply to the host's processes.
+
+Over D-Bus:
+
 ```ini
 # /etc/systemd/system/monitord.service.d/machines.conf
-# Drop CAP_SYS_ADMIN if you collect machines over D-Bus.
+[Service]
+AmbientCapabilities=CAP_SYS_PTRACE
+CapabilityBoundingSet=CAP_SYS_PTRACE
+PrivateUsers=no
+```
+
+Over varlink, where a helper also has to join the machine's PID namespace and then
+drop its capabilities (`capset`):
+
+```ini
+# /etc/systemd/system/monitord.service.d/machines.conf
 [Service]
 AmbientCapabilities=CAP_SYS_PTRACE CAP_SYS_ADMIN
 CapabilityBoundingSet=CAP_SYS_PTRACE CAP_SYS_ADMIN
+PrivateUsers=no
+RestrictNamespaces=
+RestrictNamespaces=pid
+SystemCallFilter=capset
 ```
 
 - `CAP_SYS_PTRACE` lets monitord reach each machine's sockets and files through
