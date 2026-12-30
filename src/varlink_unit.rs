@@ -277,12 +277,14 @@ pub fn map_timer_stats(output: &ListOutput, triggered: Option<&ListOutput>) -> T
         last_trigger_usec_monotonic: last_trigger
             .and_then(|timestamp| timestamp.monotonic)
             .unwrap_or(0),
+        // Left out when infinity, which is what D-Bus reports, as when the whole
+        // section is missing. A clock the timer doesn't use is an explicit 0.
         next_elapse_usec_monotonic: runtime
             .and_then(|timer| timer.next_elapse_usec_monotonic)
-            .unwrap_or(0),
+            .unwrap_or(UNSET),
         next_elapse_usec_realtime: runtime
             .and_then(|timer| timer.next_elapse_usec_realtime)
-            .unwrap_or(0),
+            .unwrap_or(UNSET),
         persistent: context.and_then(|timer| timer.persistent).unwrap_or(false),
         randomized_delay_usec: context
             .and_then(|timer| timer.randomized_delay_usec)
@@ -525,6 +527,32 @@ mod tests {
             stats.service_unit_last_state_change_usec_monotonic,
             4_691_444_098
         );
+    }
+
+    #[test]
+    fn test_map_timer_stats_without_a_next_run() {
+        // As while its service runs, and once it is stopped or has elapsed
+        let next_elapse = |monotonic, realtime| {
+            let mut output = timer_output();
+            let timer = output.runtime.as_mut().and_then(|r| r.timer.as_mut());
+            let timer = timer.expect("the fixture has a Timer section");
+            timer.next_elapse_usec_monotonic = monotonic;
+            timer.next_elapse_usec_realtime = realtime;
+            let stats = map_timer_stats(&output, None);
+            assert_eq!(stats.last_trigger_usec, 1_789_702_359_355_506);
+            (
+                stats.next_elapse_usec_monotonic,
+                stats.next_elapse_usec_realtime,
+            )
+        };
+        assert_eq!(next_elapse(None, None), (u64::MAX, u64::MAX));
+        // Each clock is on its own
+        assert_eq!(next_elapse(Some(5), None), (5, u64::MAX));
+        assert_eq!(next_elapse(None, Some(0)), (u64::MAX, 0));
+
+        let stats = map_timer_stats(&output(None, None), None);
+        assert_eq!(stats.next_elapse_usec_monotonic, u64::MAX);
+        assert_eq!(stats.next_elapse_usec_realtime, u64::MAX);
     }
 
     #[test]

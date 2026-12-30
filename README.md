@@ -1252,6 +1252,8 @@ When an individual collector fails (e.g., networkd not running, D-Bus timeout), 
 
 These represent `u64::MAX` and mean "not available" or "not tracked" for that metric. This is how systemd reports fields that are unsupported or not configured for the unit. The cgroup-derived service fields report `u64::MAX` only when neither cgroupfs nor the IPC fallback has data (e.g. `ioread_bytes` with the `io` controller disabled); `memory_available` in particular is computed even without limits, as host `MemAvailable`.
 
+For a timer's `next_elapse_usec_*` it means that no next run is scheduled: the timer is stopped, has elapsed for the last time, or its service is still running. `0` means that the timer doesn't use that clock.
+
 ## Library API
 
 monitord can be used as a Rust library. See the full API documentation at [monitord.xyz](https://monitord.xyz/monitord/index.html).

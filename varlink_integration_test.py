@@ -114,6 +114,9 @@ VERIFY_FIXTURE_SERVICES = ("monitord-verify-ci.service", "monitord-verify:ci.ser
 # Runs a binary that only root can look up, which is not a failure (#257)
 VERIFY_HIDDEN_SERVICE = "monitord-verify-hidden.service"
 VERIFY_HIDDEN_DIR = "/root/monitord-verify-ci"
+# Its service never exits, so it has no next run, which is infinity over D-Bus
+# and left out over varlink (#258)
+RUNNING_TIMER = "monitord-running-ci.timer"
 CGROUP_FIXTURE_UNIT = """[Unit]
 Description=monitord cgroupfs fixture: all accounting on plus memory limits
 
@@ -702,6 +705,38 @@ def install_verify_fixtures(container: str) -> None:
     )
     docker_exec(container, "systemctl", "daemon-reload")
     docker_exec(container, "systemctl", "start", *VERIFY_FIXTURE_SERVICES, VERIFY_HIDDEN_SERVICE)
+
+
+def install_running_timer(container: str) -> None:
+    step("Installing a timer whose service keeps running")
+    unit_dir = "/run/systemd/system"
+    service = RUNNING_TIMER.replace(".timer", ".service")
+    write_container_file(
+        container, f"{unit_dir}/{service}", "[Service]\nExecStart=/usr/bin/sleep infinity\n"
+    )
+    write_container_file(
+        container,
+        f"{unit_dir}/{RUNNING_TIMER}",
+        "[Timer]\nOnActiveSec=1ms\nAccuracySec=1ms\nOnCalendar=yearly\n",
+    )
+    docker_exec(container, "systemctl", "daemon-reload")
+    docker_exec(container, "systemctl", "start", RUNNING_TIMER)
+    for _ in range(50):
+        state = docker_exec(container, "systemctl", "show", "-P", "SubState", RUNNING_TIMER)
+        if state.strip() == "running":
+            return
+        time.sleep(0.1)
+    raise SystemExit(f"FAIL: {RUNNING_TIMER} is {state.strip()!r}, not running")
+
+
+def assert_running_timer(outputs: dict[str, Stats]) -> None:
+    step("Asserting a timer without a next run reports it as infinity")
+    for path_name, stats in outputs.items():
+        for clock in ("monotonic", "realtime"):
+            key = f"monitord.timers.{RUNNING_TIMER}.next_elapse_usec_{clock}"
+            if stats.get(key) != NOT_SET:
+                raise SystemExit(f"FAIL: {path_name}: {key} is {stats.get(key)}")
+        print(f"PASS: {path_name}: {RUNNING_TIMER} has no next run")
 
 
 def assert_verify_failures(container: str, outputs: dict[str, Stats]) -> None:
@@ -2030,6 +2065,7 @@ def main() -> None:
     install_cgroup_fixture(args.container)
     install_mixed_case_fixture(args.container)
     install_verify_fixtures(args.container)
+    install_running_timer(args.container)
     install_machine_fixture(args.container)
     install_current_machine_fixture(args.container)
 
@@ -2060,6 +2096,7 @@ def main() -> None:
     assert_time_in_state({"varlink": varlink_stats, "dbus": dbus_stats})
     assert_mixed_case_names({"varlink": varlink_stats, "dbus": dbus_stats})
     assert_verify_failures(args.container, {"varlink": varlink_stats, "dbus": dbus_stats})
+    assert_running_timer({"varlink": varlink_stats, "dbus": dbus_stats})
     assert_cgroup_fixture_values({"varlink": varlink_stats, "dbus": dbus_stats})
     compare_outputs(dbus_stats, varlink_stats)
     assert_machine_fetch_counters(dbus_stats, varlink_stats)
