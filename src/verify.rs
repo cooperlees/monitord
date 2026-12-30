@@ -1,10 +1,11 @@
 //! # verify module
 //!
 //! Collects systemd unit verification errors by running `systemd-analyze verify`
-//! on all unit files and parsing the output. Tracks counts of failing units by type.
+//! on every loaded unit with a unit file and parsing the output. Tracks counts of
+//! failing units by type.
 
 use std::collections::{HashMap, HashSet};
-use std::process::Command;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -16,6 +17,8 @@ use crate::MachineStats;
 pub enum MonitordVerifyError {
     #[error("Failed to execute systemd-analyze: {0}")]
     CommandError(String),
+    #[error("systemd-analyze verify failed without naming a unit it was asked to check: {0}")]
+    Aborted(String),
     #[error("Unable to connect to D-Bus via zbus: {0:#}")]
     ZbusError(#[from] zbus::Error),
 }
@@ -31,6 +34,20 @@ pub struct VerifyStats {
     pub by_type: HashMap<String, u64>,
 }
 
+const UNIT_TYPES: &[&str] = &[
+    "automount",
+    "device",
+    "mount",
+    "path",
+    "scope",
+    "service",
+    "slice",
+    "socket",
+    "swap",
+    "target",
+    "timer",
+];
+
 /// Extract unit type from a unit name (e.g., "foo.service" -> "service")
 fn get_unit_type(unit_name: &str) -> Option<String> {
     // Filter out obviously invalid unit names
@@ -44,7 +61,19 @@ fn get_unit_type(unit_name: &str) -> Option<String> {
         return None;
     }
 
-    unit_name.rsplit('.').next().map(|s| s.to_string())
+    let (_, unit_type) = unit_name.rsplit_once('.')?;
+    UNIT_TYPES
+        .contains(&unit_type)
+        .then(|| unit_type.to_string())
+}
+
+/// systemd warns about ordering cycles because all units are checked in one go,
+/// `shutdown.target` and everything it stops included. They differ from run to
+/// run and say nothing about the units they name.
+fn is_ordering_cycle(line: &str) -> bool {
+    line.contains(": Found ordering cycle")
+        || line.contains("deleted to break ordering cycle")
+        || line.contains("Unable to break cycle")
 }
 
 /// Parse systemd-analyze verify output to extract failing unit names
@@ -66,17 +95,22 @@ fn parse_verify_output(stderr: &str) -> HashSet<String> {
             continue;
         }
 
+        if is_ordering_cycle(trimmed) {
+            continue;
+        }
+
         let mut found_in_line = false;
 
-        // Format 1: "/path/file.service:line: message" - extract just the filename
+        // Format 1: "/path/file.service:line: message" - extract just the filename,
+        // or the unit a "/path/file.service.d/drop-in.conf" belongs to
         if line.starts_with('/') {
-            if let Some(pos) = line.find(':') {
-                let path_part = &line[..pos];
-                if let Some(filename) = path_part.rsplit('/').next() {
-                    if filename.contains('.') && get_unit_type(filename).is_some() {
-                        failing_units.insert(filename.to_string());
-                        found_in_line = true;
-                    }
+            let path = Path::new(line.split(':').next().unwrap_or_default());
+            let file_name = |path: &Path| Some(path.file_name()?.to_str()?.to_string());
+            let drop_in_of = || Some(file_name(path.parent()?)?.strip_suffix(".d")?.to_string());
+            if let Some(unit_name) = drop_in_of().or_else(|| file_name(path)) {
+                if get_unit_type(&unit_name).is_some() {
+                    failing_units.insert(unit_name);
+                    found_in_line = true;
                 }
             }
         }
@@ -132,53 +166,146 @@ fn filter_unit_names(
         .collect()
 }
 
-/// Build the `systemd-analyze verify` invocation for the given units.
+/// Where units that `systemd-analyze verify` can check live, highest priority
+/// first (see `systemd-analyze unit-paths`).
 ///
-/// The `--` separator is required: unit names like `-.mount` start with a
-/// dash and would otherwise be parsed as (bogus) options, making analyze exit
-/// before checking anything.
-fn build_verify_command(units_to_check: &[String]) -> Command {
-    let mut cmd = Command::new("systemd-analyze");
-    cmd.arg("verify");
-    cmd.arg("--");
-    for unit_name in units_to_check {
-        cmd.arg(unit_name);
+/// Transient and generated units are left out: `verify` doesn't look for them,
+/// so it would report every one as not found.
+const UNIT_DIRS: &[&str] = &[
+    "/etc/systemd/system.control",
+    "/run/systemd/system.control",
+    "/etc/systemd/system",
+    "/etc/systemd/system.attached",
+    "/run/systemd/system",
+    "/run/systemd/system.attached",
+    "/usr/local/lib/systemd/system",
+    "/usr/lib/systemd/system",
+    "/lib/systemd/system",
+];
+
+/// Unit file name to path, for every file in `dirs`. Earlier directories win.
+fn find_unit_files(dirs: &[&str]) -> HashMap<String, PathBuf> {
+    let mut unit_files = HashMap::new();
+    for dir in dirs {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            // Most hosts don't have all of them
+            Err(err) => {
+                tracing::debug!("Not looking for unit files in {dir}: {err}");
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            if let Ok(name) = entry.file_name().into_string() {
+                unit_files.entry(name).or_insert_with(|| entry.path());
+            }
+        }
     }
-    cmd
+    unit_files
+}
+
+/// `foo@.service` for `foo@bar.service`
+fn template_name(unit_name: &str) -> Option<String> {
+    let (prefix, _) = unit_name.split_once('@')?;
+    let (_, unit_type) = unit_name.rsplit_once('.')?;
+    Some(format!("{prefix}@.{unit_type}"))
+}
+
+/// A masked unit is a link to /dev/null, or an empty file. A dangling link is
+/// not masked but broken, which is for `verify` to report.
+fn is_masked(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| !metadata.is_dir() && metadata.len() == 0)
+}
+
+/// Whether `systemd-analyze verify` can say anything useful about a unit.
+fn is_verifiable(unit_name: &str, unit_files: &HashMap<String, PathBuf>) -> bool {
+    // It takes `path:alias` arguments, so it would split the name. For an
+    // unprivileged user that makes it exit before checking any unit.
+    if unit_name.contains(':') {
+        return false;
+    }
+    unit_files
+        .get(unit_name)
+        .or_else(|| unit_files.get(&template_name(unit_name)?))
+        .is_some_and(|path| !is_masked(path))
+}
+
+/// Arguments to check the given units.
+///
+/// `--man=no` skips looking up every man page a unit mentions, which took 6s of
+/// a 6.2s run. The `--` separator is required: unit names like `-.mount` start
+/// with a dash and would otherwise be parsed as (bogus) options, making analyze
+/// exit before checking anything.
+fn verify_args(units_to_check: &[String]) -> Vec<String> {
+    let mut args: Vec<String> = ["verify", "--man=no", "--"].map(String::from).into();
+    args.extend_from_slice(units_to_check);
+    args
+}
+
+/// Count failures by type, for the checked units only.
+///
+/// `verify` also reports on units it loads as dependencies of those. Counting
+/// them would ignore the allowlist and blocklist.
+///
+/// It exits non-zero both for failing units and when it gives up early, for
+/// example without a writable temp dir. Only the latter names no checked unit:
+/// problems in dependencies and ordering cycles don't change the exit status.
+fn count_failures(
+    success: bool,
+    stderr: &str,
+    checked_units: &[String],
+) -> Result<VerifyStats, MonitordVerifyError> {
+    // A problem in a template's file is reported with the template's name, and
+    // counts once however many instances there are
+    let checked: HashSet<String> = checked_units
+        .iter()
+        .flat_map(|unit_name| [Some(unit_name.clone()), template_name(unit_name)])
+        .flatten()
+        .collect();
+    let mut stats = VerifyStats::default();
+    for unit_name in parse_verify_output(stderr).intersection(&checked) {
+        stats.total += 1;
+        if let Some(unit_type) = get_unit_type(unit_name) {
+            *stats.by_type.entry(unit_type).or_insert(0) += 1;
+        }
+    }
+    if !success && stats.total == 0 {
+        return Err(MonitordVerifyError::Aborted(stderr.trim().to_string()));
+    }
+    Ok(stats)
 }
 
 /// Run `systemd-analyze verify` over the given units and count failures by type.
 ///
 /// Shared by the D-Bus and varlink enumeration paths: only the source of the
 /// unit list differs. All units are checked in one invocation for performance.
-async fn verify_units(units_to_check: Vec<String>) -> Result<VerifyStats, MonitordVerifyError> {
-    let mut stats = VerifyStats::default();
-
-    if units_to_check.is_empty() {
-        return Ok(stats);
-    }
-
-    // Run systemd-analyze verify on all units at once for better performance
-    let output =
-        tokio::task::spawn_blocking(move || build_verify_command(&units_to_check).output())
-            .await
-            .map_err(|e| MonitordVerifyError::CommandError(e.to_string()))?
-            .map_err(|e| MonitordVerifyError::CommandError(e.to_string()))?;
-
-    // Parse stderr for failing units
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let failing_units = parse_verify_output(&stderr);
-
-    // Count failures by type
-    for unit_name in failing_units {
-        stats.total += 1;
-
-        if let Some(unit_type) = get_unit_type(&unit_name) {
-            *stats.by_type.entry(unit_type).or_insert(0) += 1;
+async fn verify_units(units: Vec<String>) -> Result<VerifyStats, MonitordVerifyError> {
+    let checked = tokio::task::spawn_blocking(move || {
+        let unit_files = find_unit_files(UNIT_DIRS);
+        let wanted = units.len();
+        let units_to_check: Vec<String> = units
+            .into_iter()
+            .filter(|unit_name| is_verifiable(unit_name, &unit_files))
+            .collect();
+        tracing::debug!("verify checks {} of {wanted} units", units_to_check.len());
+        if units_to_check.is_empty() {
+            if wanted > 0 {
+                tracing::warn!("verify can't check any of the {wanted} units it was asked to");
+            }
+            return Ok(None);
         }
-    }
+        let output = crate::analyze::run(&verify_args(&units_to_check))?;
+        Ok(Some((output, units_to_check)))
+    })
+    .await
+    .map_err(|e| MonitordVerifyError::CommandError(e.to_string()))?
+    .map_err(|e: std::io::Error| MonitordVerifyError::CommandError(e.to_string()))?;
 
-    Ok(stats)
+    let Some((output, checked_units)) = checked else {
+        return Ok(VerifyStats::default());
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    count_failures(output.status.success(), &stderr, &checked_units)
 }
 
 /// Collect verification stats for all units in the system
@@ -261,7 +388,8 @@ mod tests {
         assert_eq!(get_unit_type("foo.service"), Some("service".to_string()));
         assert_eq!(get_unit_type("bar.slice"), Some("slice".to_string()));
         assert_eq!(get_unit_type("baz.timer"), Some("timer".to_string()));
-        assert_eq!(get_unit_type("test"), Some("test".to_string()));
+        assert_eq!(get_unit_type("test"), None);
+        assert_eq!(get_unit_type("libsystemd-shared-261.so"), None);
     }
 
     #[test]
@@ -294,12 +422,110 @@ mod tests {
     }
 
     #[test]
-    fn test_build_verify_command_separates_flags_from_units() {
+    fn test_verify_args_separate_flags_from_units() {
         // Units like -.mount start with a dash: without `--`, analyze parses
         // them as options and exits before checking anything.
-        let cmd = build_verify_command(&["-.mount".to_string(), "foo.service".to_string()]);
-        let args: Vec<_> = cmd.get_args().collect();
-        assert_eq!(args, vec!["verify", "--", "-.mount", "foo.service"]);
+        let args = verify_args(&["-.mount".to_string(), "foo.service".to_string()]);
+        assert_eq!(args, ["verify", "--man=no", "--", "-.mount", "foo.service"]);
+    }
+
+    #[test]
+    fn test_is_verifiable() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let etc = root.path().join("etc");
+        let usr = root.path().join("usr");
+        for dir in [&etc, &usr] {
+            std::fs::create_dir(dir).expect("create dir");
+        }
+        for name in [
+            "a.service",
+            "masked.service",
+            "getty@.service",
+            "a:b.service",
+        ] {
+            std::fs::write(usr.join(name), "[Unit]\n").expect("write unit");
+        }
+        // Masking in /etc wins over the file in /usr
+        std::os::unix::fs::symlink("/dev/null", etc.join("masked.service")).expect("mask");
+        std::fs::write(etc.join("empty.service"), "").expect("write empty unit");
+        std::os::unix::fs::symlink("/nonexistent", etc.join("dangling.service")).expect("link");
+
+        let dirs = [
+            etc.to_str().expect("utf-8 path"),
+            "/nonexistent",
+            usr.to_str().expect("utf-8 path"),
+        ];
+        let unit_files = find_unit_files(&dirs);
+        for name in ["a.service", "getty@tty1.service", "dangling.service"] {
+            assert!(is_verifiable(name, &unit_files), "{name}");
+        }
+        for name in [
+            "masked.service",
+            "empty.service",
+            "a:b.service",
+            "session-1.scope",
+            "other@tty1.service",
+            "sys-devices-virtual-tty.device",
+        ] {
+            assert!(!is_verifiable(name, &unit_files), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_count_failures_detects_early_exit() {
+        let checked = ["a.service".to_string()];
+        const CYCLE: &str = "\
+sysinit.target: Found ordering cycle: a.service/stop after sysinit.target/stop - after a.service
+sysinit.target: Job a.service/stop deleted to break ordering cycle starting with sysinit.target/stop
+";
+        const DEPENDENCY: &str =
+            "/etc/systemd/system/dep.service:6: Special user nobody configured, this is not safe!\n";
+        const NO_TEMP_DIR: &str = "Failed to setup working directory: Read-only file system\n";
+        // Neither of these is about a checked unit
+        for stderr in ["", CYCLE, DEPENDENCY] {
+            let stats = count_failures(true, stderr, &checked).expect("units were checked");
+            assert_eq!(stats, VerifyStats::default(), "{stderr}");
+        }
+        // ...so they don't explain a non-zero exit either
+        for stderr in [
+            "Couldn't process aliases: Permission denied\n",
+            "systemd-analyze: error while loading shared libraries: libsystemd-shared-261.so: cannot open\n",
+            NO_TEMP_DIR,
+            &format!("{CYCLE}{NO_TEMP_DIR}"),
+            &format!("{DEPENDENCY}{NO_TEMP_DIR}"),
+            "",
+        ] {
+            assert!(count_failures(false, stderr, &checked).is_err(), "{stderr}");
+        }
+        for stderr in [
+            "a.service: Command /nope is not executable: No such file or directory\n",
+            // A cycle systemd can't break does fail the unit
+            "a.service: Unable to break cycle starting with a.service/start\n\
+             a.service: Failed to create a.service/start: Transaction order is cyclic.\n",
+        ] {
+            let stats = count_failures(false, stderr, &checked).expect("not an early exit");
+            assert_eq!(stats.total, 1, "{stderr}");
+        }
+    }
+
+    #[test]
+    fn test_count_failures_only_for_checked_units() {
+        let stderr = "\
+/etc/systemd/system/a.service.d/override.conf:2: Unknown key 'Bogus' in section [Service], ignoring.
+/usr/lib/systemd/system/getty@.service:3: Unknown key 'Bogus' in section [Service], ignoring.
+/etc/systemd/system/blocked.service:6: Special user nobody configured, this is not safe!
+Unit masked.service is masked.
+";
+        let checked = [
+            "a.service",
+            "getty@tty1.service",
+            "getty@tty2.service",
+            "ok.timer",
+        ]
+        .map(String::from);
+        let stats = count_failures(false, stderr, &checked).expect("units were checked");
+        assert_eq!(stats.total, 2);
+        assert_eq!(stats.by_type, HashMap::from([("service".to_string(), 2)]));
     }
 
     #[test]

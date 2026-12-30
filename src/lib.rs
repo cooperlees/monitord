@@ -34,6 +34,7 @@ impl MonitordError {
     }
 }
 
+pub(crate) mod analyze;
 pub mod boot;
 pub mod cgroup;
 pub mod config;

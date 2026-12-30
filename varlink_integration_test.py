@@ -108,6 +108,9 @@ SERVICE_RENAMES: dict[str, str] = {"sshd.service": "dbus-broker.service"}
 CGROUP_FIXTURE_SERVICE = "monitord-cgroup-test.service"
 # The INI parser lowercases names, so this proves they still match (#253).
 MIXED_CASE_FIXTURE_SERVICE = "MonitordMixedCase.service"
+# Both have an unknown key for verify to report. systemd-analyze splits names at
+# a colon, so verify has to leave the second one out.
+VERIFY_FIXTURE_SERVICES = ("monitord-verify-ci.service", "monitord-verify:ci.service")
 CGROUP_FIXTURE_UNIT = """[Unit]
 Description=monitord cgroupfs fixture: all accounting on plus memory limits
 
@@ -412,6 +415,7 @@ def build_ci_configs(conf_text: str) -> tuple[str, str]:
                 dbus_lines.append(line)
                 dbus_lines.append("dbus-broker.service")
                 dbus_lines.append("kmod-static-nodes.service")
+                dbus_lines.extend(VERIFY_FIXTURE_SERVICES)
                 continue
         elif section == "[verify.allowlist]":
             # Drop the stock body: the fixture allowlist above replaces it,
@@ -672,6 +676,53 @@ def install_cgroup_fixture(container: str) -> None:
     if state != "active":
         raise SystemExit(f"FAIL: {CGROUP_FIXTURE_SERVICE} is {state!r}, not active")
     print(f"PASS: {CGROUP_FIXTURE_SERVICE} active")
+
+
+def install_verify_fixtures(container: str) -> None:
+    step("Installing verify fixture services")
+    for service in VERIFY_FIXTURE_SERVICES:
+        write_container_file(
+            container,
+            f"/run/systemd/system/{service}",
+            "[Service]\nExecStart=/usr/bin/sleep infinity\nMonitordBogusKey=1\n",
+        )
+    docker_exec(container, "systemctl", "daemon-reload")
+    docker_exec(container, "systemctl", "start", *VERIFY_FIXTURE_SERVICES)
+
+
+def assert_verify_failures(container: str, outputs: dict[str, Stats]) -> None:
+    step("Asserting verify counts failures, and fails when it checks nothing")
+    # The name with a colon is skipped, so only the other fixture counts.
+    for path_name, stats in outputs.items():
+        failing = {k: v for k, v in stats.items() if k.startswith("monitord.verify.failing.")}
+        expected = {"monitord.verify.failing.service": 1, "monitord.verify.failing.total": 1}
+        if failing != expected:
+            raise SystemExit(f"FAIL: {path_name}: verify reported {failing}")
+        print(f"PASS: {path_name}: verify counted the broken fixture only")
+
+    # As an unprivileged user and over every unit: a single name with a colon
+    # used to make systemd-analyze exit before checking anything.
+    path = "/run/monitord-verify-ci.conf"
+    conf = "[monitord]\noutput_format = json-flat\n[units]\nenabled = false\n"
+    write_container_file(container, path, conf + "[verify]\nenabled = true\n")
+    monitord = f"{CONTAINER_TARGET_DIR}/release/monitord"
+    success_key = "collector_timings.verify.success"
+    stats = json.loads(docker("exec", "--user", "nobody", container, monitord, "-c", path))
+    if stats.get(success_key) != 1 or not stats.get("verify.failing.service"):
+        raise SystemExit(f"FAIL: unprivileged verify over all units: {stats}")
+    print(f"PASS: unprivileged: {stats['verify.failing.total']} failing units")
+
+    # Without a writable temp dir systemd-analyze gives up early. That has to
+    # show as a failed collector, not as 0 failures.
+    stats = json.loads(
+        docker_exec(
+            container, "systemd-run", "--quiet", "--pipe", "--wait",
+            "-p", "ProtectSystem=strict", monitord, "-c", path,
+        )
+    )
+    if stats.get(success_key) != 0 or "verify.failing.total" in stats:
+        raise SystemExit(f"FAIL: verify that checked nothing did not fail: {stats}")
+    print("PASS: verify that checked nothing is a failed collector")
 
 
 def install_mixed_case_fixture(container: str) -> None:
@@ -1920,6 +1971,7 @@ def main() -> None:
     assert_fixture_units(args.container)
     install_cgroup_fixture(args.container)
     install_mixed_case_fixture(args.container)
+    install_verify_fixtures(args.container)
     install_machine_fixture(args.container)
     install_current_machine_fixture(args.container)
 
@@ -1949,6 +2001,7 @@ def main() -> None:
     assert_verify_enumeration_parity(dbus_log, varlink_log)
     assert_time_in_state({"varlink": varlink_stats, "dbus": dbus_stats})
     assert_mixed_case_names({"varlink": varlink_stats, "dbus": dbus_stats})
+    assert_verify_failures(args.container, {"varlink": varlink_stats, "dbus": dbus_stats})
     assert_cgroup_fixture_values({"varlink": varlink_stats, "dbus": dbus_stats})
     compare_outputs(dbus_stats, varlink_stats)
     assert_machine_fetch_counters(dbus_stats, varlink_stats)
