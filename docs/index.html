@@ -262,7 +262,11 @@
     for anything monitord reads from it: the method exists in v258, but the
     per-type context sections it returns are added by <code>varlink-service.c</code> and
     <code>varlink-timer.c</code>, which first appear in v261 — so per-service stats and
-    service types are unavailable before then. v261+ also for job listing</li>
+    service types are unavailable before then. v261+ also for job listing.
+    The units collector also reads <code>Manager.Describe</code>'s <code>UnitsLoadTimestamp</code>
+    (in the IDL from v259) to key its cross-cycle <code>Unit.List</code> caches, so they
+    work from boot and still see a <code>daemon-reexec</code>; without it they fall back
+    to <code>ReloadCount</code> and stay off until PID 1's first reload</li>
 <li>machined (<code>io.systemd.Machine.List</code> on
     <code>/run/systemd/machine/io.systemd.Machine</code>, used today for machine
     enumeration): v257+</li>
@@ -451,7 +455,8 @@ state_stats_time_in_state = true
 ignore_inactive_oneshot_services = true
 # Varlink only: reuse each [services] unit's io.systemd.Unit.List reply for up
 # to this many seconds. It is refetched sooner when the unit changes state or
-# systemd reloads; cgroup counters are still read every cycle. 0 disables.
+# systemd reloads or reexecs; cgroup counters are still read every cycle.
+# 0 disables.
 service_details_cache_max_age_secs = 300
 
 # Filter what services you want collect state stats for
@@ -558,9 +563,170 @@ enabled = false
 </code></pre>
 <p>When using the provided <code>monitord.service</code>, systemd creates <code>/run/monitord</code> via
 <code>RuntimeDirectory=monitord</code> and assigns ownership to the configured service <code>User</code>/<code>Group</code>.
+It is preserved between timer runs (<code>RuntimeDirectoryPreserve=yes</code>) so the cache gets reused. With
+that unit don't set <code>cache_dir</code> to <code>/tmp</code>: <code>PrivateTmp=yes</code> empties it after every run.
 If you run monitord another way and use the default <code>cache_dir</code> (<code>/run/monitord</code>), ensure the
 directory exists and is writable by the monitord process user so boot cache files can be created.
 Alternatively, set <code>cache_dir</code> to a location like <code>/tmp</code> that is always writable.</p>
+<h2>Security hardening</h2>
+<p>The shipped <a href="monitord.service">monitord.service</a> is sandboxed. <code>systemd-analyze security</code>
+scores it <strong>0.9 (SAFE)</strong>, down from 7.8 before (lower is better). Tested on systemd 255,
+261 and Fedora Rawhide. It runs as a <code>monitord</code> user, which has to exist or the service won't start:</p>
+<pre><code class="language-bash">useradd --system --no-create-home monitord
+</code></pre>
+<h3>What is enabled</h3>
+<table>
+<thead>
+<tr>
+<th>Option</th>
+<th>What it does</th>
+<th>Why it is safe here</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>User=monitord</code></td>
+<td>Runs as its own unprivileged user.</td>
+<td>Host stats need no privileges.</td>
+</tr>
+<tr>
+<td><code>CapabilityBoundingSet=</code> (empty)</td>
+<td>No process in the service can ever hold a capability.</td>
+<td>Only machine collection needs any (see <a href="#permissions">Permissions</a>).</td>
+</tr>
+<tr>
+<td><code>NoNewPrivileges=yes</code></td>
+<td>setuid/setgid binaries and file capabilities give nothing.</td>
+<td>The only thing executed is <code>systemd-analyze</code>, for <code>[verify]</code>.</td>
+</tr>
+<tr>
+<td><code>PrivateUsers=yes</code></td>
+<td>Own user namespace, so no privileges over host processes.</td>
+<td>No capabilities are used. The machine drop-ins turn it off.</td>
+</tr>
+<tr>
+<td><code>RestrictSUIDSGID=yes</code></td>
+<td>Can't create setuid/setgid files.</td>
+<td>Never does.</td>
+</tr>
+<tr>
+<td><code>ProtectSystem=strict</code></td>
+<td>The whole filesystem is read-only except <code>/dev</code>, <code>/proc</code>, <code>/sys</code> and <code>RuntimeDirectory=</code>.</td>
+<td>Only the boot blame cache is written, to <code>/run/monitord</code>.</td>
+</tr>
+<tr>
+<td><code>ProtectHome=read-only</code></td>
+<td><code>/home</code>, <code>/root</code> and <code>/run/user</code> are read-only.</td>
+<td><code>yes</code> would hide binaries that units run from <code>/home</code>, and <code>[verify]</code> would report those units as broken.</td>
+</tr>
+<tr>
+<td><code>PrivateTmp=yes</code></td>
+<td>Own <code>/tmp</code> and <code>/var/tmp</code>.</td>
+<td><strong>Required</strong> with <code>ProtectSystem=strict</code> for <code>[verify]</code>: without a writable temp dir <code>systemd-analyze</code> exits before checking anything.</td>
+</tr>
+<tr>
+<td><code>PrivateDevices=yes</code></td>
+<td>Only pseudo devices such as <code>/dev/null</code>.</td>
+<td>No device access needed.</td>
+</tr>
+<tr>
+<td><code>UMask=0077</code></td>
+<td>New files are private to the service.</td>
+<td>Only it reads the cache.</td>
+</tr>
+<tr>
+<td><code>ProtectClock=yes</code></td>
+<td>Can't set the clock.</td>
+<td>Only reads it.</td>
+</tr>
+<tr>
+<td><code>ProtectControlGroups=yes</code></td>
+<td><code>/sys/fs/cgroup</code> is read-only.</td>
+<td>Service stats only read it.</td>
+</tr>
+<tr>
+<td><code>ProtectHostname=yes</code></td>
+<td>Can't change the hostname.</td>
+<td>Never does.</td>
+</tr>
+<tr>
+<td><code>ProtectKernelLogs=yes</code>, <code>ProtectKernelModules=yes</code>, <code>ProtectKernelTunables=yes</code></td>
+<td>No kernel log or module loading; <code>/proc/sys</code> and <code>/sys</code> are read-only.</td>
+<td>Only reads <code>boot_id</code>, <code>meminfo</code> and interface indexes.</td>
+</tr>
+<tr>
+<td><code>LockPersonality=yes</code>, <code>RestrictRealtime=yes</code>, <code>PrivateIPC=yes</code>, <code>RemoveIPC=yes</code></td>
+<td>No execution domain changes, realtime scheduling or shared SysV IPC.</td>
+<td>None are used.</td>
+</tr>
+<tr>
+<td><code>MemoryDenyWriteExecute=yes</code></td>
+<td>No memory that is both writable and executable.</td>
+<td>No JIT.</td>
+</tr>
+<tr>
+<td><code>RestrictNamespaces=yes</code></td>
+<td>Can't create or join namespaces.</td>
+<td>Only machine collection over varlink does.</td>
+</tr>
+<tr>
+<td><code>RestrictAddressFamilies=AF_UNIX</code>, <code>IPAddressDeny=any</code></td>
+<td>No IP, netlink or raw sockets, and no IP traffic.</td>
+<td>D-Bus and varlink are local sockets. A <code>tcp:</code> <code>dbus_address</code> needs both relaxed.</td>
+</tr>
+<tr>
+<td><code>SystemCallArchitectures=native</code></td>
+<td>No 32-bit syscalls.</td>
+<td>Everything run is native.</td>
+</tr>
+<tr>
+<td><code>SystemCallFilter=@system-service</code>, minus <code>@privileged @resources</code></td>
+<td>Syscall allowlist for normal services. <code>SystemCallErrorNumber=EPERM</code> returns an error instead of killing the process.</td>
+<td>No blocked call is needed for host collection.</td>
+</tr>
+</tbody>
+</table>
+<h3>What is left out, and why</h3>
+<table>
+<thead>
+<tr>
+<th>Option</th>
+<th>Why</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ProtectProc=</code></td>
+<td>Hides <code>/proc/1</code>, so all <code>pid1.*</code> stats vanish. <code>invisible</code> is an option with <code>[pid1]</code> disabled.</td>
+</tr>
+<tr>
+<td><code>PrivatePIDs=yes</code></td>
+<td>Breaks silently: PID 1 becomes monitord, so <code>pid1.*</code> describes the wrong process.</td>
+</tr>
+<tr>
+<td><code>ProcSubset=pid</code></td>
+<td>Hides <code>boot_id</code>, so the boot blame cache never works.</td>
+</tr>
+<tr>
+<td><code>PrivateNetwork=yes</code></td>
+<td>Hides the host's interfaces, so networkd stats lose their interface names unless they are collected over varlink.</td>
+</tr>
+<tr>
+<td><code>ProtectHome=yes</code> or <code>tmpfs</code>, <code>NoExecPaths=/</code></td>
+<td>Causes false <code>[verify]</code> failures for units with binaries in <code>/home</code> or (<code>NoExecPaths=</code>) outside <code>/usr</code>.</td>
+</tr>
+<tr>
+<td><code>DynamicUser=yes</code></td>
+<td>Works with dbus-broker, but <code>dbus-daemon</code> can't look up dynamic users, so every D-Bus collector fails there.</td>
+</tr>
+<tr>
+<td><code>RestrictFileSystems=</code></td>
+<td>A service using it failed to start (<code>Failed to create inner BPF map</code>) on systemd 261 with Linux 7.3.</td>
+</tr>
+</tbody>
+</table>
+<p>Collecting from machines needs capabilities and some of the sandbox relaxed. The
+drop-ins are in <a href="#permissions">Permissions</a> and score 1.4 (D-Bus) and 1.9 (varlink).</p>
 <h2>systemd-report integration</h2>
 <p>systemd 260+ ships <code>systemd-report</code>, which gathers metrics from every
 <code>io.systemd.Metrics</code> socket in <code>/run/systemd/report/</code>. With
@@ -708,11 +874,28 @@ if you don't monitor machines. When running as a non-root user (like the shipped
 </tr>
 </tbody>
 </table>
+<p>The shipped <code>monitord.service</code> grants neither, so it collects host stats only. It
+still tries to connect to any containers and logs a <code>Permission denied</code> error for
+each: set <code>enabled = false</code> in <code>[machines]</code> to turn that off. To collect them, add one
+of these drop-ins. Both also turn off <code>PrivateUsers=</code>, as capabilities inside a private
+user namespace don't apply to the host's processes.</p>
+<p>Over D-Bus:</p>
 <pre><code class="language-ini"># /etc/systemd/system/monitord.service.d/machines.conf
-# Drop CAP_SYS_ADMIN if you collect machines over D-Bus.
+[Service]
+AmbientCapabilities=CAP_SYS_PTRACE
+CapabilityBoundingSet=CAP_SYS_PTRACE
+PrivateUsers=no
+</code></pre>
+<p>Over varlink, where a helper also has to join the machine's PID namespace and then
+drop its capabilities (<code>capset</code>):</p>
+<pre><code class="language-ini"># /etc/systemd/system/monitord.service.d/machines.conf
 [Service]
 AmbientCapabilities=CAP_SYS_PTRACE CAP_SYS_ADMIN
 CapabilityBoundingSet=CAP_SYS_PTRACE CAP_SYS_ADMIN
+PrivateUsers=no
+RestrictNamespaces=
+RestrictNamespaces=pid
+SystemCallFilter=capset
 </code></pre>
 <ul>
 <li><code>CAP_SYS_PTRACE</code> lets monitord reach each machine's sockets and files through

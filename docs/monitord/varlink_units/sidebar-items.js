@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["METRICS_SOCKET_PATH"],"fn":["apply_oneshot_types","apply_unit_details","get_unit_stats","parse_metrics","parse_one_metric","select_oneshot_candidates","shared_metrics","update_unit_stats"],"struct":["UnitDiscovery"],"type":["SharedMetrics"]};
+window.SIDEBAR_ITEMS = {"constant":["METRICS_SOCKET_PATH"],"enum":["UnitsLoad"],"fn":["apply_oneshot_types","apply_unit_details","get_unit_stats","parse_metrics","parse_one_metric","select_oneshot_candidates","shared_metrics","update_unit_stats"],"struct":["UnitDiscovery"],"type":["SharedMetrics"]};
