@@ -60,9 +60,7 @@ fn keep_machine(
     allowlist: &HashSet<String>,
     blocklist: &HashSet<String>,
 ) -> bool {
-    class == "container"
-        && !blocklist.contains(name)
-        && (allowlist.is_empty() || allowlist.contains(name))
+    class == "container" && crate::config::name_is_wanted(name, allowlist, blocklist)
 }
 
 pub fn filter_machines(
@@ -719,8 +717,8 @@ mod tests {
         let listed: Vec<crate::varlink::machine::ListOutput> = serde_json::from_str(
             r#"[
                 {"name":"foo","class":"container","leader":{"pid":10}},
-                {"name":"bar","class":"container","leader":{"pid":11}},
-                {"name":"baz","class":"container","leader":{"pid":12}},
+                {"name":"Bar","class":"container","leader":{"pid":11}},
+                {"name":"Baz","class":"container","leader":{"pid":12}},
                 {"name":"vm0","class":"vm","leader":{"pid":13}},
                 {"name":".host","class":"host","leader":{"pid":1}},
                 {"name":"noleader","class":"container"}
@@ -732,14 +730,14 @@ mod tests {
         let all = super::filter_listed_machines(listed.clone(), &HashSet::new(), &blocklist);
         assert_eq!(
             all,
-            std::collections::HashMap::from([("foo".to_string(), 10), ("baz".to_string(), 12)])
+            std::collections::HashMap::from([("foo".to_string(), 10), ("Baz".to_string(), 12)])
         );
 
         let allowlist = HashSet::from(["baz".to_string(), "vm0".to_string()]);
         let allowed = super::filter_listed_machines(listed, &allowlist, &blocklist);
         assert_eq!(
             allowed,
-            std::collections::HashMap::from([("baz".to_string(), 12)])
+            std::collections::HashMap::from([("Baz".to_string(), 12)])
         );
     }
 

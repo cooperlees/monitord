@@ -231,15 +231,11 @@ async fn collect_boot_blame_dbus(
         let unit_name = unit_info.0;
         let unit_path = unit_info.6;
 
-        // Apply blocklist: skip units explicitly excluded
-        if config.boot_blame.blocklist.contains(&unit_name) {
-            debug!("Skipping boot blame for {} due to blocklist", &unit_name);
-            continue;
-        }
-        // Apply allowlist: if non-empty, only include listed units
-        if !config.boot_blame.allowlist.is_empty()
-            && !config.boot_blame.allowlist.contains(&unit_name)
-        {
+        if !crate::config::name_is_wanted(
+            &unit_name,
+            &config.boot_blame.allowlist,
+            &config.boot_blame.blocklist,
+        ) {
             continue;
         }
 

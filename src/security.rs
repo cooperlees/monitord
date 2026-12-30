@@ -24,7 +24,7 @@ use thiserror::Error;
 use tokio::sync::RwLock;
 use tracing::debug;
 
-use crate::config::SecurityConfig;
+use crate::config::{name_is_wanted, SecurityConfig};
 use crate::varlink_units::UnitsLoad;
 use crate::MachineStats;
 
@@ -275,16 +275,6 @@ fn parse_checks(
         .collect()
 }
 
-/// Whether a unit passes the allowlist and blocklist.
-///
-/// The INI parser lowercases both lists, so names are compared lowercased or
-/// units such as `ModemManager.service` could never match.
-fn is_wanted(unit: &str, config: &SecurityConfig) -> bool {
-    let unit = unit.to_lowercase();
-    let listed = |list: &HashSet<String>| list.iter().any(|name| name.to_lowercase() == unit);
-    (config.allowlist.is_empty() || listed(&config.allowlist)) && !listed(&config.blocklist)
-}
-
 /// Pull `261.3-0ubuntu3` out of `systemd 261 (261.3-0ubuntu3)`.
 fn parse_analyzer_version(stdout: &str) -> Option<String> {
     let line = stdout.lines().next()?;
@@ -375,7 +365,7 @@ fn collect_security_stats(config: &SecurityConfig) -> Result<SecurityStats, Moni
         .map_err(|err| MonitordSecurityError::ParseError(err.to_string()))?;
     let mut services: BTreeMap<String, ServiceSecurity> = parse_summary(rows)?
         .into_iter()
-        .filter(|(unit, _)| is_wanted(unit, config))
+        .filter(|(unit, _)| name_is_wanted(unit, &config.allowlist, &config.blocklist))
         .collect();
 
     if config.failed_checks && !services.is_empty() {
@@ -625,18 +615,6 @@ mod tests {
             output_with_timeout(Command::new("sleep").arg("60"), Duration::from_millis(50));
         assert!(matches!(result, Err(MonitordSecurityError::Timeout(_))));
         assert!(started.elapsed() < Duration::from_secs(30));
-    }
-
-    #[test]
-    fn test_is_wanted_ignores_case() {
-        // Lowercase, as the INI parser hands them over
-        let mut config = SecurityConfig::default();
-        assert!(is_wanted("ModemManager.service", &config));
-        config.allowlist = HashSet::from(["modemmanager.service".to_string()]);
-        assert!(is_wanted("ModemManager.service", &config));
-        assert!(!is_wanted("cron.service", &config));
-        config.blocklist = HashSet::from(["modemmanager.service".to_string()]);
-        assert!(!is_wanted("ModemManager.service", &config));
     }
 
     #[test]

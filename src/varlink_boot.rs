@@ -44,11 +44,7 @@ fn collect_activations(
         let Some(unit_name) = metric.object() else {
             continue;
         };
-        if config.blocklist.contains(unit_name) {
-            debug!("Skipping boot blame for {} due to blocklist", unit_name);
-            continue;
-        }
-        if !config.allowlist.is_empty() && !config.allowlist.contains(unit_name) {
+        if !crate::config::name_is_wanted(unit_name, &config.allowlist, &config.blocklist) {
             continue;
         }
         if !metric.value().is_i64() {
@@ -248,8 +244,8 @@ mod tests {
 
     #[test]
     fn test_allowlist_and_blocklist() {
-        let mut metrics = unit_metrics("wanted.service", 1_000_000, 3_000_000);
-        metrics.extend(unit_metrics("blocked.service", 1_000_000, 9_000_000));
+        let mut metrics = unit_metrics("Wanted.service", 1_000_000, 3_000_000);
+        metrics.extend(unit_metrics("Blocked.service", 1_000_000, 9_000_000));
         metrics.extend(unit_metrics("unlisted.service", 1_000_000, 8_000_000));
 
         let blocked = BootBlameConfig {
@@ -257,7 +253,7 @@ mod tests {
             ..config()
         };
         let stats = rank_slowest(collect_activations(&metrics, &blocked), 5);
-        assert!(!stats.contains_key("blocked.service"));
+        assert!(!stats.contains_key("Blocked.service"));
         assert!(stats.contains_key("unlisted.service"));
 
         let allowed = BootBlameConfig {
@@ -266,6 +262,6 @@ mod tests {
         };
         let stats = rank_slowest(collect_activations(&metrics, &allowed), 5);
         assert_eq!(stats.len(), 1);
-        assert!(stats.contains_key("wanted.service"));
+        assert!(stats.contains_key("Wanted.service"));
     }
 }
