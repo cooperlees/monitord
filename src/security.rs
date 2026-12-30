@@ -6,15 +6,12 @@
 //! releases, so it is run rather than reimplemented here.
 //!
 //! Scores only move when unit files do, so they are cached until PID 1 reloads
-//! its units or `cache_max_age_secs` passes. The cache is kept in memory, for
-//! daemon mode and library users that call `stat_collector` once per scrape,
-//! and on disk, for one-shot runs from a timer.
+//! its units or `cache_max_age_secs` passes.
 
-use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::process::Output;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
 
 use int_enum::IntEnum;
 use strum_macros::EnumString;
@@ -23,7 +20,7 @@ use tokio::sync::RwLock;
 use tracing::debug;
 
 use crate::config::{name_is_wanted, SecurityConfig};
-use crate::varlink_units::UnitsLoad;
+use crate::reload_cache::{Location, Memory, ReloadCache, Systemd};
 use crate::MachineStats;
 
 const CACHE_FILE_NAME: &str = "security_scores.json";
@@ -108,90 +105,15 @@ struct CheckRow {
     exposure: Option<String>,
 }
 
-/// Everything that has to be unchanged for cached scores to be reused.
+/// Settings the scores depend on, besides the units themselves.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
-struct CacheKey {
-    boot_id: Option<String>,
-    units_load: UnitsLoad,
+struct CacheConfig {
     failed_checks: bool,
-    allowlist: Vec<String>,
-    blocklist: Vec<String>,
+    allowlist: BTreeSet<String>,
+    blocklist: BTreeSet<String>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
-struct CachedScores {
-    key: CacheKey,
-    /// Wall clock seconds, as the disk copy outlives the process
-    collected_at_secs: u64,
-    stats: SecurityStats,
-}
-
-/// A static, as library users call `stat_collector` once per scrape so nothing
-/// that call owns outlives a cycle.
-static MEMORY_CACHE: Mutex<Option<CachedScores>> = Mutex::new(None);
-
-impl CacheKey {
-    fn new(config: &SecurityConfig, boot_id: Option<String>, units_load: UnitsLoad) -> Self {
-        let sorted = |set: &HashSet<String>| {
-            let mut names: Vec<String> = set.iter().cloned().collect();
-            names.sort_unstable();
-            names
-        };
-        Self {
-            boot_id,
-            units_load,
-            failed_checks: config.failed_checks,
-            allowlist: sorted(&config.allowlist),
-            blocklist: sorted(&config.blocklist),
-        }
-    }
-}
-
-impl CachedScores {
-    /// A collection time in the future means the clock was set back, so the age
-    /// is unknown and the entry is not used.
-    fn is_current(&self, key: &CacheKey, now_secs: u64, max_age_secs: u64) -> bool {
-        self.key == *key
-            && now_secs
-                .checked_sub(self.collected_at_secs)
-                .is_some_and(|age| age < max_age_secs)
-    }
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
-}
-
-fn cache_file_path(cache_dir: &str) -> PathBuf {
-    Path::new(cache_dir).join(CACHE_FILE_NAME)
-}
-
-async fn read_disk_cache(path: &Path) -> Option<CachedScores> {
-    let content = tokio::fs::read(path)
-        .await
-        .map_err(|err| debug!("No security cache read from {}: {err}", path.display()))
-        .ok()?;
-    serde_json::from_slice(&content)
-        .map_err(|err| debug!("Ignoring security cache {}: {err}", path.display()))
-        .ok()
-}
-
-/// Failing to write only costs the next process a collection, so it is logged
-/// and never fails the collector.
-async fn write_disk_cache(path: &Path, cached: &CachedScores) {
-    let result = async {
-        if let Some(dir) = path.parent() {
-            tokio::fs::create_dir_all(dir).await?;
-        }
-        tokio::fs::write(path, serde_json::to_vec(cached)?).await
-    }
-    .await;
-    if let Err(err) = result {
-        debug!("Unable to write security cache {}: {err}", path.display());
-    }
-}
+static MEMORY_CACHE: Memory<CacheConfig, SecurityStats> = Memory::new(None);
 
 fn parse_exposure(exposure: &str) -> Result<f64, MonitordSecurityError> {
     exposure
@@ -338,39 +260,6 @@ fn collect_security_stats(config: &SecurityConfig) -> Result<SecurityStats, Moni
     })
 }
 
-/// When PID 1 last loaded its units, over varlink if this cycle uses it.
-///
-/// Only a cache key: without it the cache still expires by age, so failing to
-/// get it is not an error.
-async fn units_load(
-    describe: Option<crate::varlink_system::SharedDescribe>,
-    dbus: &crate::DbusCell,
-    dbus_timeout: u64,
-) -> UnitsLoad {
-    if let Some(describe) = describe {
-        match describe.await {
-            Ok(runtime) => return UnitsLoad::from_runtime(&runtime),
-            Err(err) => debug!("No UnitsLoadTimestamp over varlink: {err:#}"),
-        }
-    }
-    let over_dbus = async {
-        let connection = crate::dbus_connection(dbus, dbus_timeout).await?;
-        let manager = crate::dbus::zbus_systemd::ManagerProxy::builder(&connection)
-            .cache_properties(zbus::proxy::CacheProperties::No)
-            .build()
-            .await?;
-        anyhow::Ok(manager.units_load_timestamp().await?)
-    };
-    match over_dbus.await {
-        Ok(0) => UnitsLoad::NeverReloaded,
-        Ok(usec) => UnitsLoad::At(usec),
-        Err(err) => {
-            debug!("No UnitsLoadTimestamp over D-Bus: {err:#}");
-            UnitsLoad::Unknown
-        }
-    }
-}
-
 /// Async wrapper that updates security stats when passed a locked struct
 pub async fn update_security_stats(
     config: Arc<crate::config::Config>,
@@ -379,42 +268,31 @@ pub async fn update_security_stats(
     locked_machine_stats: Arc<RwLock<MachineStats>>,
 ) -> anyhow::Result<()> {
     let security = &config.security;
-    let max_age_secs = security.cache_max_age_secs;
-    let cache_path = cache_file_path(&security.cache_dir);
-
-    // Read before scoring: a reload in between leaves a key older than its
-    // scores, which costs a second collection but never serves stale ones.
-    let mut key = None;
-    if max_age_secs > 0 {
-        let boot_id = crate::boot::get_boot_id()
-            .await
-            .map_err(|err| debug!("No boot id for the security cache: {err}"))
-            .ok();
-        let units_load = units_load(describe, &dbus, config.monitord.dbus_timeout).await;
-        let wanted = CacheKey::new(security, boot_id, units_load);
-
-        let mut cached = MEMORY_CACHE
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-            .filter(|cached| cached.is_current(&wanted, now_secs(), max_age_secs));
-        // Without a boot id a file from a previous boot can't be told apart
-        if cached.is_none() && wanted.boot_id.is_some() {
-            cached = read_disk_cache(&cache_path)
-                .await
-                .filter(|cached| cached.is_current(&wanted, now_secs(), max_age_secs));
-        }
-        if let Some(cached) = cached {
-            debug!("Using cached security scores");
-            locked_machine_stats.write().await.security_stats = Some(cached.stats.clone());
-            *MEMORY_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = Some(cached);
-            return Ok(());
-        }
-        key = Some(wanted);
+    let cache = ReloadCache::open(
+        Location {
+            memory: &MEMORY_CACHE,
+            path: Path::new(&security.cache_dir).join(CACHE_FILE_NAME),
+            max_age_secs: security.cache_max_age_secs,
+        },
+        CacheConfig {
+            failed_checks: security.failed_checks,
+            allowlist: security.allowlist.iter().cloned().collect(),
+            blocklist: security.blocklist.iter().cloned().collect(),
+        },
+        Systemd {
+            describe,
+            dbus: &dbus,
+            dbus_timeout: config.monitord.dbus_timeout,
+        },
+    )
+    .await;
+    if let Some(stats) = cache.get().await {
+        debug!("Using cached security scores");
+        locked_machine_stats.write().await.security_stats = Some(stats);
+        return Ok(());
     }
 
     debug!("Collecting security scores with systemd-analyze");
-    let collected_at_secs = now_secs();
     let config_clone = Arc::clone(&config);
     let stats = tokio::task::spawn_blocking(move || collect_security_stats(&config_clone.security))
         .await
@@ -428,16 +306,8 @@ pub async fn update_security_stats(
             .services
             .values()
             .all(|service| service.failed_checks.is_some());
-    if let Some(key) = key.filter(|_| complete) {
-        let cached = CachedScores {
-            key,
-            collected_at_secs,
-            stats,
-        };
-        if cached.key.boot_id.is_some() {
-            write_disk_cache(&cache_path, &cached).await;
-        }
-        *MEMORY_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = Some(cached);
+    if complete {
+        cache.put(stats).await;
     }
     Ok(())
 }
@@ -452,24 +322,6 @@ mod tests {
 
     fn names(units: &[&str]) -> Vec<String> {
         units.iter().map(|unit| unit.to_string()).collect()
-    }
-
-    fn cached(key: CacheKey) -> CachedScores {
-        CachedScores {
-            key,
-            collected_at_secs: 1000,
-            stats: SecurityStats {
-                analyzer_version: "261.3".to_string(),
-                services: BTreeMap::from([(
-                    "cron.service".to_string(),
-                    ServiceSecurity {
-                        exposure: 9.6,
-                        predicate: SecurityPredicate::UNSAFE,
-                        failed_checks: Some(BTreeMap::from([("PrivateDevices".to_string(), 0.2)])),
-                    },
-                )]),
-            },
-        }
     }
 
     #[test]
@@ -551,53 +403,5 @@ mod tests {
             Some("261")
         );
         assert_eq!(parse_analyzer_version(""), None);
-    }
-
-    #[test]
-    fn test_cache_validity() {
-        let config = SecurityConfig::default();
-        let key = CacheKey::new(&config, Some("boot".to_string()), UnitsLoad::At(1));
-        let scores = cached(key.clone());
-
-        assert!(scores.is_current(&key, 1000, 60));
-        assert!(scores.is_current(&key, 1059, 60));
-        assert!(!scores.is_current(&key, 1060, 60), "expired");
-        assert!(!scores.is_current(&key, 999, 60), "clock was set back");
-
-        let reloaded = CacheKey::new(&config, Some("boot".to_string()), UnitsLoad::At(2));
-        assert!(!scores.is_current(&reloaded, 1000, 60));
-        let rebooted = CacheKey::new(&config, Some("other".to_string()), UnitsLoad::At(1));
-        assert!(!scores.is_current(&rebooted, 1000, 60));
-        let with_checks = SecurityConfig {
-            failed_checks: true,
-            ..SecurityConfig::default()
-        };
-        let with_checks = CacheKey::new(&with_checks, Some("boot".to_string()), UnitsLoad::At(1));
-        assert!(!scores.is_current(&with_checks, 1000, 60));
-        let reconfigured = SecurityConfig {
-            blocklist: HashSet::from(["cron.service".to_string()]),
-            ..SecurityConfig::default()
-        };
-        let reconfigured = CacheKey::new(&reconfigured, Some("boot".to_string()), UnitsLoad::At(1));
-        assert!(!scores.is_current(&reconfigured, 1000, 60));
-    }
-
-    #[tokio::test]
-    async fn test_disk_cache_round_trip() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cache_dir = dir.path().join("monitord");
-        let path = cache_file_path(cache_dir.to_str().expect("utf-8 path"));
-        assert_eq!(read_disk_cache(&path).await, None);
-
-        let scores = cached(CacheKey::new(
-            &SecurityConfig::default(),
-            Some("boot".to_string()),
-            UnitsLoad::NeverReloaded,
-        ));
-        write_disk_cache(&path, &scores).await;
-        assert_eq!(read_disk_cache(&path).await, Some(scores));
-
-        std::fs::write(&path, b"{\"key\":").expect("write torn file");
-        assert_eq!(read_disk_cache(&path).await, None);
     }
 }
