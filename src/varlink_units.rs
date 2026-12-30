@@ -21,6 +21,7 @@ use tracing::error;
 
 use tracing::warn;
 
+use crate::config::{name_is_listed, name_is_wanted};
 use crate::timer::TimerStats;
 use crate::unit_constants::{
     is_unit_unhealthy, is_unit_unhealthy_for_service, SystemdUnitActiveState, SystemdUnitLoadState,
@@ -73,16 +74,37 @@ fn parse_metric_enum<T: FromStr>(metric: &ListOutput) -> Option<T> {
 
 /// Check if a unit name should be skipped based on allowlist/blocklist
 fn should_skip_unit(object_name: &str, config: &crate::config::UnitsConfig) -> bool {
-    if config.state_stats_blocklist.contains(object_name) {
-        debug!("Skipping state stats for {} due to blocklist", object_name);
-        return true;
+    !name_is_wanted(
+        object_name,
+        &config.state_stats_allowlist,
+        &config.state_stats_blocklist,
+    )
+}
+
+/// The `[services]` units to ask PID 1 about, sorted.
+///
+/// `Unit.List` needs a unit's exact name, which the config may have lowercased,
+/// so take it from the metrics stream. An entry the stream doesn't have, such as
+/// an alias, is asked about as configured. The INI parser lowercased it, so an
+/// alias with uppercase letters is still not found.
+fn select_services(metrics: &[ListOutput], services: &HashSet<String>) -> Vec<String> {
+    if services.is_empty() {
+        return Vec::new();
     }
-    if !config.state_stats_allowlist.is_empty()
-        && !config.state_stats_allowlist.contains(object_name)
-    {
-        return true;
-    }
-    false
+    let mut names: BTreeSet<String> = metrics
+        .iter()
+        .filter(|metric| metric.name_suffix() == "UnitLoadState")
+        .filter_map(|metric| metric.object())
+        .filter(|name| name_is_listed(name, services))
+        .map(str::to_string)
+        .collect();
+    let unmatched: Vec<String> = services
+        .iter()
+        .filter(|entry| !names.iter().any(|name| name.eq_ignore_ascii_case(entry)))
+        .cloned()
+        .collect();
+    names.extend(unmatched);
+    names.into_iter().collect()
 }
 
 /// Parse state of a unit into our unit_states hash
@@ -154,7 +176,7 @@ pub fn parse_one_metric(
         "NRestarts" => {
             // Service stats follow the [services] list (like the D-Bus path),
             // independent of the state_stats gating used for unit_states.
-            if !services.contains(&object_name) {
+            if !name_is_listed(&object_name, services) {
                 return Ok(());
             }
             if !metric.value().is_i64() {
@@ -185,7 +207,7 @@ pub fn parse_one_metric(
         }
         "StatusErrno" => {
             // Per-service like NRestarts above: tracked for the [services] list only.
-            if !services.contains(&object_name) {
+            if !name_is_listed(&object_name, services) {
                 return Ok(());
             }
             if !metric.value().is_i64() {
@@ -438,6 +460,8 @@ pub(crate) async fn collect_metrics(
 pub struct UnitDiscovery {
     /// Every timer unit, sorted.
     pub timer_names: Vec<String>,
+    /// The `[services]` units under their real names (see `select_services`).
+    pub service_names: Vec<String>,
     /// `io.systemd.Manager.ReloadCount`, which invalidates every reload cache.
     pub reload_count: Option<u64>,
     /// `UnitsLoadTimestamp` from `Manager.Describe`, the other half of the
@@ -806,7 +830,7 @@ pub async fn parse_metrics(
             .filter(move |metric| metric.name_suffix() == suffix)
             .filter_map(|metric| {
                 let object = metric.object()?;
-                services.contains(object).then_some(())?;
+                name_is_listed(object, services).then_some(())?;
                 Some((object.to_string(), metric.value().as_i64()?))
             })
     };
@@ -819,6 +843,7 @@ pub async fn parse_metrics(
 
     Ok(UnitDiscovery {
         timer_names: timer_names.into_iter().collect(),
+        service_names: select_services(&metrics, services),
         reload_count,
         units_load: UnitsLoad::Unknown,
         state_changes,
@@ -925,13 +950,7 @@ fn select_timers(timer_names: &[String], config: &crate::config::TimersConfig) -
     }
     timer_names
         .iter()
-        .filter(|name| {
-            if config.blocklist.contains(*name) {
-                debug!("Skipping timer stats for {} due to blocklist", name);
-                return false;
-            }
-            config.allowlist.is_empty() || config.allowlist.contains(*name)
-        })
+        .filter(|name| name_is_wanted(name, &config.allowlist, &config.blocklist))
         .cloned()
         .collect()
 }
@@ -958,7 +977,7 @@ pub async fn apply_unit_details(
         select_oneshot_candidates(&machine_stats.units, &config.units)
     };
     let timers = select_timers(&discovery.timer_names, &config.timers);
-    if candidates.is_empty() && config.services.is_empty() && timers.is_empty() {
+    if candidates.is_empty() && discovery.service_names.is_empty() && timers.is_empty() {
         return Ok(());
     }
 
@@ -975,7 +994,7 @@ pub async fn apply_unit_details(
     let mut known_services = lock_cache(&SERVICE_DETAILS_CACHE).take(&cache_key, service_epoch);
     let mut service_outputs: Vec<(String, crate::varlink::unit::ListOutput, Instant)> = Vec::new();
     let mut services_from_cache: u64 = 0;
-    for name in &config.services {
+    for name in &discovery.service_names {
         if let Some(entry) = take_current_service(
             &mut known_services,
             name,
@@ -1130,7 +1149,7 @@ pub async fn apply_unit_details(
         lookup.fetches(),
         lookup.fetch_total().as_secs_f64() * 1000.0,
         lookup.fetch_max().as_secs_f64() * 1000.0,
-        config.services.len(),
+        discovery.service_names.len(),
         services_from_cache,
         oneshot_types.len(),
         known_types.len(),
@@ -1424,6 +1443,50 @@ mod tests {
             last_trigger_usec,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn test_select_services_uses_real_names() {
+        let load_state = |unit: &str| ListOutput {
+            name: "io.systemd.Manager.UnitLoadState".to_string(),
+            value: serde_json::json!("loaded"),
+            object: Some(unit.to_string()),
+            fields: None,
+        };
+        let metrics = [
+            load_state("ModemManager.service"),
+            load_state("cron.service"),
+            load_state("other.service"),
+        ];
+        // As the INI parser hands them over. The alias isn't in the stream.
+        let services = HashSet::from([
+            "modemmanager.service".to_string(),
+            "cron.service".to_string(),
+            "alias.service".to_string(),
+        ]);
+        assert_eq!(
+            select_services(&metrics, &services),
+            ["ModemManager.service", "alias.service", "cron.service"]
+        );
+        assert!(select_services(&metrics, &HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn test_select_timers_ignores_case() {
+        let names = ["MyBackup.timer".to_string(), "other.timer".to_string()];
+        let lists = |allow: &[&str], block: &[&str]| crate::config::TimersConfig {
+            enabled: true,
+            allowlist: allow.iter().map(|name| name.to_string()).collect(),
+            blocklist: block.iter().map(|name| name.to_string()).collect(),
+        };
+        assert_eq!(
+            select_timers(&names, &lists(&["mybackup.timer"], &[])),
+            ["MyBackup.timer"]
+        );
+        assert_eq!(
+            select_timers(&names, &lists(&[], &["mybackup.timer"])),
+            ["other.timer"]
+        );
     }
 
     #[test]

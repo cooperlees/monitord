@@ -2,7 +2,7 @@
 //!
 //! Handle getting statistics of our Dbus daemon/broker
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -18,6 +18,7 @@ use zbus::fdo::{DBusProxy, StatsProxy};
 use zbus::names::BusName;
 use zbus::{Dict, OwnedVariant, Variant};
 
+use crate::config::{name_is_listed, name_is_wanted};
 use crate::MachineStats;
 
 #[derive(Error, Debug)]
@@ -576,6 +577,16 @@ async fn parse_peer_accounting(
     Ok(Some(result))
 }
 
+/// `name_is_wanted` for something known by two names: listing either is enough.
+fn either_is_wanted(
+    names: [&str; 2],
+    allowlist: &HashSet<String>,
+    blocklist: &HashSet<String>,
+) -> bool {
+    let listed = |list| names.iter().any(|name| name_is_listed(name, list));
+    (allowlist.is_empty() || listed(allowlist)) && !listed(blocklist)
+}
+
 fn filter_and_collect_peer_accounting(
     config: &crate::config::Config,
     peers: Option<&Vec<DBusBrokerPeerAccounting>>,
@@ -594,20 +605,11 @@ fn filter_and_collect_peer_accounting(
 
             let id = peer.id.as_str();
             let name = peer.get_name();
-            if config.dbus_stats.peer_blocklist.contains(id)
-                || config.dbus_stats.peer_blocklist.contains(name)
-            {
-                return false;
-            }
-
-            if !config.dbus_stats.peer_allowlist.is_empty()
-                && !config.dbus_stats.peer_allowlist.contains(id)
-                && !config.dbus_stats.peer_allowlist.contains(name)
-            {
-                return false;
-            }
-
-            true
+            either_is_wanted(
+                [id, name],
+                &config.dbus_stats.peer_allowlist,
+                &config.dbus_stats.peer_blocklist,
+            )
         })
         .map(|peer| (peer.id.clone(), peer.clone()))
         .collect();
@@ -635,13 +637,11 @@ fn filter_and_collect_cgroup_accounting(
             }
         };
 
-        if config.dbus_stats.cgroup_blocklist.contains(&cgroup_name) {
-            continue;
-        }
-
-        if !config.dbus_stats.cgroup_allowlist.is_empty()
-            && !config.dbus_stats.cgroup_allowlist.contains(&cgroup_name)
-        {
+        if !name_is_wanted(
+            &cgroup_name,
+            &config.dbus_stats.cgroup_allowlist,
+            &config.dbus_stats.cgroup_blocklist,
+        ) {
             continue;
         }
 
@@ -744,20 +744,11 @@ fn parse_user_accounting(
         .filter_map(parse_user_struct)
         .filter(|user| {
             let uid = user.uid.to_string();
-            if config.dbus_stats.user_blocklist.contains(&uid)
-                || config.dbus_stats.user_blocklist.contains(&user.username)
-            {
-                return false;
-            }
-
-            if !config.dbus_stats.user_allowlist.is_empty()
-                && !config.dbus_stats.user_allowlist.contains(&uid)
-                && !config.dbus_stats.user_allowlist.contains(&user.username)
-            {
-                return false;
-            }
-
-            true
+            either_is_wanted(
+                [&uid, &user.username],
+                &config.dbus_stats.user_allowlist,
+                &config.dbus_stats.user_blocklist,
+            )
         })
         .map(|user| (user.uid, user))
         .collect();
@@ -965,6 +956,27 @@ mod tests {
         let pid_dir = proc_root.join(pid.to_string());
         symlink(target, pid_dir.join("fd").join(fd.to_string())).expect("create fake fd link");
         fs::write(pid_dir.join("fdinfo").join(fd.to_string()), fdinfo).expect("write fake fdinfo");
+    }
+
+    #[test]
+    fn test_either_is_wanted() {
+        let list = |name: &str| HashSet::from([name.to_string()]);
+        let none = HashSet::new();
+        let peer = [":1.5", "org.freedesktop.NetworkManager"];
+        // Lowercased, as the INI parser hands it over
+        for entry in ["org.freedesktop.networkmanager", ":1.5"] {
+            assert!(either_is_wanted(peer, &list(entry), &none));
+            assert!(!either_is_wanted(peer, &none, &list(entry)));
+            assert!(!either_is_wanted(peer, &list(entry), &list(entry)));
+        }
+        // Allowed by one name, blocked by the other
+        assert!(!either_is_wanted(
+            peer,
+            &list(":1.5"),
+            &list("org.freedesktop.networkmanager")
+        ));
+        assert!(!either_is_wanted(peer, &list(":1.6"), &none));
+        assert!(either_is_wanted(peer, &none, &none));
     }
 
     #[test]

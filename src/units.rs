@@ -32,6 +32,7 @@ pub enum MonitordUnitsError {
     SystemTimeError(#[from] std::time::SystemTimeError),
 }
 
+use crate::config::{name_is_listed, name_is_wanted};
 use crate::timer::TimerStats;
 use crate::MachineStats;
 
@@ -506,13 +507,11 @@ pub async fn parse_state(
     config: &crate::config::UnitsConfig,
     connection: Option<&zbus::Connection>,
 ) -> Result<(bool, Option<UnitStates>), MonitordUnitsError> {
-    if config.state_stats_blocklist.contains(&unit.name) {
-        debug!("Skipping state stats for {} due to blocklist", &unit.name);
-        return Ok((false, None));
-    }
-    if !config.state_stats_allowlist.is_empty()
-        && !config.state_stats_allowlist.contains(&unit.name)
-    {
+    if !name_is_wanted(
+        &unit.name,
+        &config.state_stats_allowlist,
+        &config.state_stats_blocklist,
+    ) {
         return Ok((false, None));
     }
     let active_state = SystemdUnitActiveState::from_str(&unit.active_state)
@@ -874,7 +873,7 @@ pub async fn parse_unit_state(
                 }
 
                 // Collect service stats
-                if config.services.contains(&unit.name) {
+                if name_is_listed(&unit.name, &config.services) {
                     debug!("Collecting service stats for {:?}", &unit);
                     match parse_service(
                         &connection,
@@ -896,9 +895,11 @@ pub async fn parse_unit_state(
                 // Collect timer stats
                 if config.timers.enabled
                     && unit.name.ends_with(SYSTEMD_TIMER_SUFFIX)
-                    && !config.timers.blocklist.contains(&unit.name)
-                    && (config.timers.allowlist.is_empty()
-                        || config.timers.allowlist.contains(&unit.name))
+                    && name_is_wanted(
+                        &unit.name,
+                        &config.timers.allowlist,
+                        &config.timers.blocklist,
+                    )
                 {
                     match crate::timer::collect_timer_stats(&connection, &unit).await {
                         Ok(ts) => outcome.timer_stats_entry = Some(ts),
@@ -1072,7 +1073,7 @@ mod tests {
         assert!(!did_fetch);
 
         // Create an allow list
-        config.state_stats_allowlist = HashSet::from([test_unit_name.clone()]);
+        config.state_stats_allowlist = HashSet::from([test_unit_name.to_uppercase()]);
 
         // test no blocklist and only allow list - Should equal the same as no lists above
         let mut allowlist_stats = SystemdUnitStats::default();
@@ -1086,7 +1087,7 @@ mod tests {
         assert!(!did_fetch);
 
         // Now add a blocklist
-        config.state_stats_blocklist = HashSet::from([test_unit_name]);
+        config.state_stats_blocklist = HashSet::from([test_unit_name.to_uppercase()]);
 
         // test blocklist with allow list (show it's preferred)
         let mut blocklist_stats = SystemdUnitStats::default();

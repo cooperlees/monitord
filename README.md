@@ -215,7 +215,8 @@ link_state_dir = /run/systemd/netif/links
 [pid1]
 enabled = true
 
-# Services to grab extra stats for
+# Services to grab extra stats for. Names here and in every allowlist and
+# blocklist ignore case
 # .service is important as that's what DBus returns from `list_units`
 [services]
 foo.service

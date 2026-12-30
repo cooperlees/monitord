@@ -132,8 +132,7 @@ pub fn metric_name_is_valid(metric_name: &str, source: &str) -> bool {
 
 /// Whether a socket name in the report directory should be collected.
 ///
-/// `allowlist`/`blocklist` entries are compared case-insensitively and must
-/// already be lowercase, as `configparser` hands them over.
+/// `allowlist`/`blocklist` entries are compared case-insensitively.
 pub fn should_collect_source(
     name: &str,
     allowlist: &HashSet<String>,
@@ -147,26 +146,20 @@ pub fn should_collect_source(
     {
         return false;
     }
-    // The INI parser lowercases keys, so lists hold lowercased names.
-    let lowered = name.to_lowercase();
-    if blocklist.contains(&lowered) {
-        return false;
-    }
-    allowlist.is_empty() || allowlist.contains(&lowered)
+    crate::config::name_is_wanted(name, allowlist, blocklist)
 }
 
 /// Whether `metric_name` is in `blocklist`, exactly or below an entry at a
 /// dot boundary, so a family entry covers all of its sub-names.
 ///
-/// Entries must already be lowercase, as `configparser` hands them over.
+/// Case is ignored, so entries can be lowercased or as systemd spells them.
 pub fn metric_is_blocked(metric_name: &str, blocklist: &HashSet<String>) -> bool {
     if blocklist.is_empty() {
         return false;
     }
-    let lowered = metric_name.to_lowercase();
-    let mut prefix = lowered.as_str();
+    let mut prefix = metric_name;
     loop {
-        if blocklist.contains(prefix) {
+        if crate::config::name_is_listed(prefix, blocklist) {
             return true;
         }
         match prefix.rsplit_once('.') {
@@ -615,9 +608,10 @@ mod tests {
 
     #[test]
     fn test_metric_is_blocked() {
+        // One as the INI parser lowercases it, one as a library caller may write it
         let blocklist = HashSet::from([
             "io.systemd.basic.machineid".to_string(),
-            "io.systemd.basic.smbios".to_string(),
+            "io.systemd.Basic.SMBIOS".to_string(),
         ]);
         assert!(metric_is_blocked("io.systemd.Basic.MachineID", &blocklist));
         // A family entry covers every name below it at a dot boundary

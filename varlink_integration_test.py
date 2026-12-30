@@ -106,6 +106,8 @@ SERVICE_RENAMES: dict[str, str] = {"sshd.service": "dbus-broker.service"}
 # must not collide with anything in stock monitord.conf, and it is appended
 # to [services] (not renamed) so dbus-broker stays covered too.
 CGROUP_FIXTURE_SERVICE = "monitord-cgroup-test.service"
+# The INI parser lowercases names, so this proves they still match (#253).
+MIXED_CASE_FIXTURE_SERVICE = "MonitordMixedCase.service"
 CGROUP_FIXTURE_UNIT = """[Unit]
 Description=monitord cgroupfs fixture: all accounting on plus memory limits
 
@@ -398,6 +400,10 @@ def build_ci_configs(conf_text: str) -> tuple[str, str]:
     for line in conf_text.splitlines():
         if line.startswith("["):
             section = line.strip()
+            if section == "[units.state_stats.allowlist]":
+                dbus_lines.append(line)
+                dbus_lines.append(MIXED_CASE_FIXTURE_SERVICE)
+                continue
             if section == "[verify.allowlist]":
                 # Restrict analyze to the fixture units: full verify runs
                 # analyze over every unit and would dominate the test's
@@ -417,6 +423,7 @@ def build_ci_configs(conf_text: str) -> tuple[str, str]:
             # appending (not renaming) keeps dbus-broker covered too.
             if line.strip() == "dbus-broker.service":
                 dbus_lines.append(line)
+                dbus_lines.append(MIXED_CASE_FIXTURE_SERVICE)
                 line = CGROUP_FIXTURE_SERVICE
         elif section == "[machines.allowlist]":
             # Stock monitord.conf names machines that do not exist here;
@@ -665,6 +672,30 @@ def install_cgroup_fixture(container: str) -> None:
     if state != "active":
         raise SystemExit(f"FAIL: {CGROUP_FIXTURE_SERVICE} is {state!r}, not active")
     print(f"PASS: {CGROUP_FIXTURE_SERVICE} active")
+
+
+def install_mixed_case_fixture(container: str) -> None:
+    step("Installing mixed-case fixture service")
+    # In /run, so the fixture machines sharing /etc don't get it.
+    write_container_file(
+        container,
+        f"/run/systemd/system/{MIXED_CASE_FIXTURE_SERVICE}",
+        "[Service]\nExecStart=/usr/bin/sleep infinity\n",
+    )
+    docker_exec(container, "systemctl", "daemon-reload")
+    docker_exec(container, "systemctl", "start", MIXED_CASE_FIXTURE_SERVICE)
+
+
+def assert_mixed_case_names(outputs: dict[str, Stats]) -> None:
+    step("Asserting names with uppercase letters match on both paths")
+    for path_name, stats in outputs.items():
+        key = f"monitord.services.{MIXED_CASE_FIXTURE_SERVICE}.active_enter_timestamp"
+        if not stats.get(key):
+            raise SystemExit(f"FAIL: {path_name}: {key}={stats.get(key, '<missing>')!r}")
+        key = f"monitord.unit_states.{MIXED_CASE_FIXTURE_SERVICE}.active_state"
+        if stats.get(key) != 1:  # active
+            raise SystemExit(f"FAIL: {path_name}: {key}={stats.get(key, '<missing>')!r}")
+        print(f"PASS: {path_name}: {MIXED_CASE_FIXTURE_SERVICE} tracked")
 
 
 def assert_cgroup_fixture_values(outputs: dict[str, Stats]) -> None:
@@ -1888,6 +1919,7 @@ def main() -> None:
     generate_configs(repo, args.container)
     assert_fixture_units(args.container)
     install_cgroup_fixture(args.container)
+    install_mixed_case_fixture(args.container)
     install_machine_fixture(args.container)
     install_current_machine_fixture(args.container)
 
@@ -1916,6 +1948,7 @@ def main() -> None:
     assert_machine_varlink_usage({"varlink": varlink_stats, "dbus": dbus_stats})
     assert_verify_enumeration_parity(dbus_log, varlink_log)
     assert_time_in_state({"varlink": varlink_stats, "dbus": dbus_stats})
+    assert_mixed_case_names({"varlink": varlink_stats, "dbus": dbus_stats})
     assert_cgroup_fixture_values({"varlink": varlink_stats, "dbus": dbus_stats})
     compare_outputs(dbus_stats, varlink_stats)
     assert_machine_fetch_counters(dbus_stats, varlink_stats)

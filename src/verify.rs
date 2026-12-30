@@ -128,17 +128,7 @@ fn filter_unit_names(
 ) -> Vec<String> {
     all_units
         .into_iter()
-        .filter(|unit_name| {
-            // Apply allowlist
-            if !allowlist.is_empty() && !allowlist.contains(unit_name) {
-                return false;
-            }
-            // Apply blocklist
-            if blocklist.contains(unit_name) {
-                return false;
-            }
-            true
-        })
+        .filter(|unit_name| crate::config::name_is_wanted(unit_name, allowlist, blocklist))
         .collect()
 }
 
@@ -277,8 +267,8 @@ mod tests {
     #[test]
     fn test_filter_unit_names() {
         let all = vec![
-            "wanted.service".to_string(),
-            "blocked.service".to_string(),
+            "Wanted.service".to_string(),
+            "Blocked.service".to_string(),
             "other.timer".to_string(),
         ];
 
@@ -289,7 +279,7 @@ mod tests {
                 &HashSet::new(),
                 &HashSet::from(["blocked.service".to_string()]),
             ),
-            vec!["wanted.service".to_string(), "other.timer".to_string()]
+            vec!["Wanted.service".to_string(), "other.timer".to_string()]
         );
 
         // Non-empty allowlist: only listed units, minus blocklisted.
@@ -299,7 +289,7 @@ mod tests {
                 &HashSet::from(["wanted.service".to_string(), "blocked.service".to_string()]),
                 &HashSet::from(["blocked.service".to_string()]),
             ),
-            vec!["wanted.service".to_string()]
+            vec!["Wanted.service".to_string()]
         );
     }
 

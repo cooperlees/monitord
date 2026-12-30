@@ -361,6 +361,25 @@ pub struct ReportConfig {
     pub metric_blocklist: HashSet<String>,
 }
 
+/// Whether `name` is in a list of unit, machine or D-Bus names, ignoring case.
+///
+/// The INI parser lowercases list entries, so an exact match would never find
+/// `ModemManager.service`. Library callers can pass entries in any case. All of
+/// these names are ASCII.
+pub(crate) fn name_is_listed(name: &str, list: &HashSet<String>) -> bool {
+    list.contains(name) || list.iter().any(|entry| entry.eq_ignore_ascii_case(name))
+}
+
+/// Whether `name` passes an allowlist and a blocklist. An empty allowlist allows
+/// every name, and the blocklist wins over it.
+pub(crate) fn name_is_wanted(
+    name: &str,
+    allowlist: &HashSet<String>,
+    blocklist: &HashSet<String>,
+) -> bool {
+    (allowlist.is_empty() || name_is_listed(name, allowlist)) && !name_is_listed(name, blocklist)
+}
+
 /// Config struct
 /// Each section represents an ini file section
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -1298,6 +1317,26 @@ varlink = false
         // See everything set / overloaded ...
         let actual_config: Config = ini_config.try_into().expect("Failed to parse config");
         assert_eq!(expected_config, actual_config);
+    }
+
+    #[test]
+    fn test_names_match_ignoring_case() {
+        let list = |name: &str| HashSet::from([name.to_string()]);
+        let none = HashSet::new();
+        // Lowercased by the INI parser, or as a library caller typed it
+        for entry in ["modemmanager.service", "ModemManager.service"] {
+            assert!(name_is_listed("ModemManager.service", &list(entry)));
+            assert!(name_is_wanted("ModemManager.service", &list(entry), &none));
+            assert!(!name_is_wanted("ModemManager.service", &none, &list(entry)));
+            assert!(!name_is_wanted(
+                "ModemManager.service",
+                &list(entry),
+                &list(entry)
+            ));
+            assert!(!name_is_wanted("cron.service", &list(entry), &none));
+            assert!(name_is_wanted("cron.service", &none, &list(entry)));
+        }
+        assert!(name_is_wanted("cron.service", &none, &none));
     }
 
     #[test]
