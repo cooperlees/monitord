@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["MonitordSecurityError","SecurityPredicate"],"fn":["update_security_stats"],"struct":["SecurityStats","ServiceSecurity"]};
