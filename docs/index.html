@@ -278,6 +278,8 @@
     <code>/run/systemd/report/</code>, used by the opt-in <code>[report] collect</code>): v260+.
     Which sources exist depends on the distro and which <code>systemd-report-*.socket</code>
     units are enabled</li>
+<li>systemd v250+ for the opt-in <code>[security]</code> scores, which use
+  <code>systemd-analyze security --json</code></li>
 </ul>
 <h2>What does monitord monitor?</h2>
 <p>monitord collects systemd health metrics via D-Bus (and optionally Varlink) and outputs them as JSON. It provides visibility into:</p>
@@ -292,6 +294,7 @@
 <li><strong>D-Bus daemon stats</strong> — connection counts, match rules, and per-peer/per-cgroup/per-user breakdowns (dbus-broker and dbus-daemon)</li>
 <li><strong>Containers</strong> — recursively collects the same metrics from containers registered with <code>systemd-machined</code> (e.g. systemd-nspawn; VMs are skipped)</li>
 <li><strong>Unit verification</strong> — runs <code>systemd-analyze verify</code> and reports failing unit counts by type</li>
+<li><strong>Security exposure</strong> — runs <code>systemd-analyze security</code> and reports each service's exposure score, cached as scores rarely change (see <a href="#security-exposure-scores">Security exposure scores</a>)</li>
 <li><strong>systemd-report sources</strong> — opt-in pass-through of every other <code>io.systemd.Metrics</code> source in <code>/run/systemd/report/</code> (systemd v260+, see <a href="#systemd-report-sources">systemd-report sources</a>)</li>
 </ul>
 <h2>Run Modes</h2>
@@ -428,7 +431,8 @@ link_state_dir = /run/systemd/netif/links
 [pid1]
 enabled = true
 
-# Services to grab extra stats for
+# Services to grab extra stats for. Names here and in every allowlist and
+# blocklist ignore case
 # .service is important as that's what DBus returns from `list_units`
 [services]
 foo.service
@@ -546,8 +550,8 @@ io.systemd.Basic.SMBIOS
 io.systemd.Basic.TPM2
 io.systemd.Journal.HighPriorityMessage
 
-# Unit verification using systemd-analyze verify
-# Disabled by default as it can be slow on large systems
+# Unit verification using systemd-analyze verify. Checks loaded units that have
+# a unit file, but not generated, transient or masked ones, or names with a colon
 [verify]
 enabled = false
 
@@ -560,6 +564,28 @@ enabled = false
 [verify.blocklist]
 # noisy.service
 # broken.timer
+
+# Exposure scores from systemd-analyze security (systemd v250+), 0.0 (best) to
+# 10.0 (worst), for every loaded long-running service
+# Disabled by default
+[security]
+enabled = false
+# Also report which checks each service fails. Up to ~80 keys per service
+failed_checks = false
+# Scores are cached until systemd reloads its units, for at most this many
+# seconds. 0 turns the cache off
+cache_max_age_secs = 3600
+# Directory where the cache file is stored (optional)
+# Defaults to /run/monitord if not set; avoid world-writable dirs like /tmp when running privileged
+# cache_dir = /run/monitord
+
+# Optional: only report specific services (if empty, all are reported)
+[security.allowlist]
+# example.service
+
+# Optional: never report specific services
+[security.blocklist]
+# noisy.service
 </code></pre>
 <p>When using the provided <code>monitord.service</code>, systemd creates <code>/run/monitord</code> via
 <code>RuntimeDirectory=monitord</code> and assigns ownership to the configured service <code>User</code>/<code>Group</code>.
@@ -597,7 +623,7 @@ scores it <strong>0.9 (SAFE)</strong>, down from 7.8 before (lower is better). T
 <tr>
 <td><code>NoNewPrivileges=yes</code></td>
 <td>setuid/setgid binaries and file capabilities give nothing.</td>
-<td>The only thing executed is <code>systemd-analyze</code>, for <code>[verify]</code>.</td>
+<td>The only thing executed is <code>systemd-analyze</code>, for <code>[verify]</code> and <code>[security]</code>.</td>
 </tr>
 <tr>
 <td><code>PrivateUsers=yes</code></td>
@@ -612,7 +638,7 @@ scores it <strong>0.9 (SAFE)</strong>, down from 7.8 before (lower is better). T
 <tr>
 <td><code>ProtectSystem=strict</code></td>
 <td>The whole filesystem is read-only except <code>/dev</code>, <code>/proc</code>, <code>/sys</code> and <code>RuntimeDirectory=</code>.</td>
-<td>Only the boot blame cache is written, to <code>/run/monitord</code>.</td>
+<td>Only the boot blame and security score caches are written, to <code>/run/monitord</code>.</td>
 </tr>
 <tr>
 <td><code>ProtectHome=read-only</code></td>
@@ -727,6 +753,64 @@ scores it <strong>0.9 (SAFE)</strong>, down from 7.8 before (lower is better). T
 </table>
 <p>Collecting from machines needs capabilities and some of the sandbox relaxed. The
 drop-ins are in <a href="#permissions">Permissions</a> and score 1.4 (D-Bus) and 1.9 (varlink).</p>
+<h2>Security exposure scores</h2>
+<p>With <code>[security] enabled = true</code>, monitord reports the <code>systemd-analyze security</code> score of
+every loaded long-running service on the host. Services inside machines are not scored.
+It needs systemd v250+.</p>
+<ul>
+<li><code>security.services.&lt;unit&gt;.exposure</code>: 0.0 (best) to 10.0 (worst)</li>
+<li><code>security.services.&lt;unit&gt;.predicate</code>: systemd's rating of the score. 0 = unknown,
+  1 = PERFECT, 2 = SAFE, 3 = OK, 4 = MEDIUM, 5 = EXPOSED, 6 = UNSAFE, 7 = DANGEROUS</li>
+<li><code>security.services.&lt;unit&gt;.failed_checks.&lt;check&gt;</code>: what each failed check adds to the
+  exposure. Only with <code>failed_checks = true</code></li>
+<li><code>security.analyzer_version</code>: version of the <code>systemd-analyze</code> used. Its checks change
+  between releases, so compare scores from the same version</li>
+</ul>
+<p>Example for one service, with <code>failed_checks = true</code> and trimmed to 3 of its 27 failed
+checks. As <code>json-flat</code>:</p>
+<pre><code class="language-json">{
+  &quot;security.analyzer_version&quot;: &quot;261.3-0ubuntu3&quot;,
+  &quot;security.services.chrony.service.exposure&quot;: 3.7,
+  &quot;security.services.chrony.service.failed_checks.NoNewPrivileges&quot;: 0.2,
+  &quot;security.services.chrony.service.failed_checks.PrivateDevices&quot;: 0.2,
+  &quot;security.services.chrony.service.failed_checks.PrivateNetwork&quot;: 0.5,
+  &quot;security.services.chrony.service.predicate&quot;: 3
+}
+</code></pre>
+<p>As <code>json</code> or <code>json-pretty</code>:</p>
+<pre><code class="language-json">{
+  &quot;security_stats&quot;: {
+    &quot;analyzer_version&quot;: &quot;261.3-0ubuntu3&quot;,
+    &quot;services&quot;: {
+      &quot;chrony.service&quot;: {
+        &quot;exposure&quot;: 3.7,
+        &quot;predicate&quot;: 3,
+        &quot;failed_checks&quot;: {
+          &quot;NoNewPrivileges&quot;: 0.2,
+          &quot;PrivateDevices&quot;: 0.2,
+          &quot;PrivateNetwork&quot;: 0.5
+        }
+      }
+    }
+  }
+}
+</code></pre>
+<p>Check names are systemd's own <code>json_field</code> values, passed through unchanged. Some contain
+odd characters, such as the stray <code>)</code> that systemd 261 puts at the end of
+<code>CapabilityBoundingSet_CAP_NET_BIND_SERVICE_BROADCAST_RAW)</code>.</p>
+<p>Scores are cached in memory and in <code>&lt;cache_dir&gt;/security_scores.json</code>. They are collected
+again after a <code>daemon-reload</code> or <code>daemon-reexec</code>, a reboot, a change to <code>[security]</code>, or
+<code>cache_max_age_secs</code>. A service first loaded without a reload can therefore take up to
+<code>cache_max_age_secs</code> to show up, and one that was unloaded as long to go away.</p>
+<p>What a score does not tell you:</p>
+<ul>
+<li>Resource limits are ignored: a service with unbounded memory and tasks can score well</li>
+<li>Commands with a <code>+</code> prefix run without the sandbox, but don't affect the score</li>
+<li>Sandboxing a service applies to itself is not seen, and its IPC access is not checked</li>
+<li>It is a weighted sum: good for spotting regressions, not as an absolute bar</li>
+</ul>
+<p><code>systemd-analyze</code> reads the services over D-Bus, whatever <code>[varlink]</code> is set to. That is not a
+fallback, so <code>no_fallback = true</code> does not stop it. Each run is killed after 30 seconds.</p>
 <h2>systemd-report integration</h2>
 <p>systemd 260+ ships <code>systemd-report</code>, which gathers metrics from every
 <code>io.systemd.Metrics</code> socket in <code>/run/systemd/report/</code>. With
@@ -972,13 +1056,16 @@ they are not repeated below.</p>
   &quot;collector_timings.pid1.elapsed_ms&quot;: 0.94,
   &quot;collector_timings.pid1.start_offset_ms&quot;: 0.1,
   &quot;collector_timings.pid1.success&quot;: 1,
+  &quot;collector_timings.security.elapsed_ms&quot;: 0.42,
+  &quot;collector_timings.security.start_offset_ms&quot;: 0.12,
+  &quot;collector_timings.security.success&quot;: 1,
   &quot;collector_timings.system_state.elapsed_ms&quot;: 2.38,
   &quot;collector_timings.system_state.start_offset_ms&quot;: 0.12,
   &quot;collector_timings.system_state.success&quot;: 1,
   &quot;collector_timings.units.elapsed_ms&quot;: 53.24,
   &quot;collector_timings.units.start_offset_ms&quot;: 0.06,
   &quot;collector_timings.units.success&quot;: 1,
-  &quot;collector_timings.verify.elapsed_ms&quot;: 31.07,
+  &quot;collector_timings.verify.elapsed_ms&quot;: 184.55,
   &quot;collector_timings.verify.start_offset_ms&quot;: 0.13,
   &quot;collector_timings.verify.success&quot;: 1,
   &quot;collector_timings.version.elapsed_ms&quot;: 2.25,
@@ -1048,6 +1135,10 @@ they are not repeated below.</p>
   &quot;report.io.systemd.Basic.metrics.OSRelease.ID&quot;: &quot;fedora&quot;,
   &quot;report.io.systemd.Basic.metrics.PressureAvg10.resource_cpu.type_some&quot;: 0.92041015625,
   &quot;report.io.systemd.Basic.up&quot;: 1,
+  &quot;security.analyzer_version&quot;: &quot;255.7-1.fc40&quot;,
+  &quot;security.services.chronyd.service.exposure&quot;: 3.7,
+  &quot;security.services.chronyd.service.failed_checks.PrivateNetwork&quot;: 0.5,
+  &quot;security.services.chronyd.service.predicate&quot;: 3,
   &quot;services.chronyd.service.active_enter_timestamp&quot;: 1683556542382710,
   &quot;services.chronyd.service.active_exit_timestamp&quot;: 0,
   &quot;services.chronyd.service.cpuusage_nsec&quot;: 328951000,
@@ -1117,11 +1208,10 @@ they are not repeated below.</p>
   &quot;varlink_usage.units&quot;: 1,
   &quot;varlink_usage.verify&quot;: 1,
   &quot;varlink_usage.version&quot;: 1,
-  &quot;verify.failing.device&quot;: 43,
-  &quot;verify.failing.mount&quot;: 15,
-  &quot;verify.failing.service&quot;: 31,
+  &quot;verify.failing.service&quot;: 4,
   &quot;verify.failing.slice&quot;: 1,
-  &quot;verify.failing.total&quot;: 97,
+  &quot;verify.failing.socket&quot;: 1,
+  &quot;verify.failing.total&quot;: 6,
   &quot;version&quot;: &quot;255.7-1.fc40&quot;
 }
 </code></pre>
