@@ -266,7 +266,9 @@
     The units collector also reads <code>Manager.Describe</code>'s <code>UnitsLoadTimestamp</code>
     (in the IDL from v259) to key its cross-cycle <code>Unit.List</code> caches, so they
     work from boot and still see a <code>daemon-reexec</code>; without it they fall back
-    to <code>ReloadCount</code> and stay off until PID 1's first reload</li>
+    to <code>ReloadCount</code> and stay off until PID 1's first reload.
+    The <code>[verify]</code> and <code>[security]</code> caches use the same timestamp. v258 doesn't
+    report it over varlink, so there they only expire by age</li>
 <li>machined (<code>io.systemd.Machine.List</code> on
     <code>/run/systemd/machine/io.systemd.Machine</code>, used today for machine
     enumeration): v257+</li>
@@ -293,7 +295,7 @@
 <li><strong>Boot blame</strong> — the N slowest units at boot, similar to <code>systemd-analyze blame</code></li>
 <li><strong>D-Bus daemon stats</strong> — connection counts, match rules, and per-peer/per-cgroup/per-user breakdowns (dbus-broker and dbus-daemon)</li>
 <li><strong>Containers</strong> — recursively collects the same metrics from containers registered with <code>systemd-machined</code> (e.g. systemd-nspawn; VMs are skipped)</li>
-<li><strong>Unit verification</strong> — runs <code>systemd-analyze verify</code> and reports failing unit counts by type</li>
+<li><strong>Unit verification</strong> — runs <code>systemd-analyze verify</code> and reports failing unit counts by type, cached for 10 minutes by default</li>
 <li><strong>Security exposure</strong> — runs <code>systemd-analyze security</code> and reports each service's exposure score, cached as scores rarely change (see <a href="#security-exposure-scores">Security exposure scores</a>)</li>
 <li><strong>systemd-report sources</strong> — opt-in pass-through of every other <code>io.systemd.Metrics</code> source in <code>/run/systemd/report/</code> (systemd v260+, see <a href="#systemd-report-sources">systemd-report sources</a>)</li>
 </ul>
@@ -551,9 +553,17 @@ io.systemd.Basic.TPM2
 io.systemd.Journal.HighPriorityMessage
 
 # Unit verification using systemd-analyze verify. Checks loaded units that have
-# a unit file, but not generated, transient or masked ones, or names with a colon
+# a unit file, but not generated, transient or masked ones, or names with a colon.
+# Binaries that monitord's user can't look up, such as in /root, are not checked
 [verify]
 enabled = false
+# Results are cached until systemd reloads its units, for at most this many
+# seconds. Unit files and binaries changed without a daemon-reload can take that
+# long to be noticed. 0 turns the cache off
+cache_max_age_secs = 600
+# Directory where the cache file is stored (optional)
+# Defaults to /run/monitord if not set; avoid world-writable dirs like /tmp when running privileged
+# cache_dir = /run/monitord
 
 # Optional: only verify specific units (if empty, all units are checked)
 [verify.allowlist]
@@ -638,7 +648,7 @@ scores it <strong>0.9 (SAFE)</strong>, down from 7.8 before (lower is better). T
 <tr>
 <td><code>ProtectSystem=strict</code></td>
 <td>The whole filesystem is read-only except <code>/dev</code>, <code>/proc</code>, <code>/sys</code> and <code>RuntimeDirectory=</code>.</td>
-<td>Only the boot blame and security score caches are written, to <code>/run/monitord</code>.</td>
+<td>Only the boot blame, verify and security score caches are written, to <code>/run/monitord</code>.</td>
 </tr>
 <tr>
 <td><code>ProtectHome=read-only</code></td>
@@ -1824,6 +1834,7 @@ Machines support.</p>
 <p>When an individual collector fails (e.g., networkd not running, D-Bus timeout), monitord logs a warning and continues with the remaining collectors. Check stderr output or increase the log level (<code>-l debug</code>) to see which collectors had issues.</p>
 <p><strong>Large u64 values (18446744073709551615) in output</strong></p>
 <p>These represent <code>u64::MAX</code> and mean "not available" or "not tracked" for that metric. This is how systemd reports fields that are unsupported or not configured for the unit. The cgroup-derived service fields report <code>u64::MAX</code> only when neither cgroupfs nor the IPC fallback has data (e.g. <code>ioread_bytes</code> with the <code>io</code> controller disabled); <code>memory_available</code> in particular is computed even without limits, as host <code>MemAvailable</code>.</p>
+<p>For a timer's <code>next_elapse_usec_*</code> it means that no next run is scheduled: the timer is stopped, has elapsed for the last time, or its service is still running. <code>0</code> means that the timer doesn't use that clock.</p>
 <h2>Library API</h2>
 <p>monitord can be used as a Rust library. See the full API documentation at <a href="https://monitord.xyz/monitord/index.html">monitord.xyz</a>.</p>
 <h2>DBus</h2>
@@ -1896,7 +1907,9 @@ true, so collectors can be moved to varlink one at a time by setting a section t
 false. Container collection additionally requires <code>[machines] varlink</code>. Timers have no
 toggle of their own: they ride the units path and follow <code>[units] varlink</code>.
 <code>[system-state] varlink</code> also gates version collection, which shares the
-<code>Manager.Describe</code> call — including when <code>[system-state]</code> itself is disabled.</p>
+<code>Manager.Describe</code> call — including when <code>[system-state]</code> itself is disabled.
+The <code>[verify]</code> and <code>[security]</code> caches make that call too, to notice a reload. <code>[verify] varlink</code>
+decides it for the first, and the global switch alone for the second, which has no toggle.</p>
 <h3>Metrics collected via Varlink</h3>
 <p><strong>Units</strong> (<code>io.systemd.Metrics</code> — systemd v260+, v261+ for jobs queued, exact totals, load-state totals, time-in-state, service errno, and the <code>ActiveTimestamp</code>/<code>InactiveExitTimestamp</code> families boot blame reads):
 - Unit counts by type (service, mount, socket, target, device, automount, timer, path, slice, scope)
