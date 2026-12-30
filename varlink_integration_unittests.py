@@ -438,6 +438,24 @@ class ShippedUnitPropertiesTest(unittest.TestCase):
         for key in ("User=", "Group=", "ExecStart=", "Type=", "#", "AmbientCapabilities="):
             self.assertFalse(any(v.startswith(key) for v in values), key)
 
+    def test_machines_drop_ins_match_readme(self) -> None:
+        from pathlib import Path
+
+        readme = (Path(__file__).resolve().parent / "README.md").read_text()
+        for caps, relaxed in vit.MACHINES_DROP_IN.items():
+            if not caps:
+                continue
+            block = "\n".join(
+                [
+                    "[Service]",
+                    f"AmbientCapabilities={caps}",
+                    f"CapabilityBoundingSet={caps}",
+                    *relaxed,
+                    "```",
+                ]
+            )
+            self.assertIn(block, readme, caps)
+
 
 class ReportSocketTest(unittest.TestCase):
     SERVICE = """\
