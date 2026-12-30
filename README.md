@@ -334,8 +334,8 @@ io.systemd.Basic.SMBIOS
 io.systemd.Basic.TPM2
 io.systemd.Journal.HighPriorityMessage
 
-# Unit verification using systemd-analyze verify
-# Disabled by default as it can be slow on large systems
+# Unit verification using systemd-analyze verify. Checks loaded units that have
+# a unit file, but not generated, transient or masked ones, or names with a colon
 [verify]
 enabled = false
 
@@ -712,7 +712,7 @@ they are not repeated below.
   "collector_timings.units.elapsed_ms": 53.24,
   "collector_timings.units.start_offset_ms": 0.06,
   "collector_timings.units.success": 1,
-  "collector_timings.verify.elapsed_ms": 31.07,
+  "collector_timings.verify.elapsed_ms": 184.55,
   "collector_timings.verify.start_offset_ms": 0.13,
   "collector_timings.verify.success": 1,
   "collector_timings.version.elapsed_ms": 2.25,
@@ -855,11 +855,10 @@ they are not repeated below.
   "varlink_usage.units": 1,
   "varlink_usage.verify": 1,
   "varlink_usage.version": 1,
-  "verify.failing.device": 43,
-  "verify.failing.mount": 15,
-  "verify.failing.service": 31,
+  "verify.failing.service": 4,
   "verify.failing.slice": 1,
-  "verify.failing.total": 97,
+  "verify.failing.socket": 1,
+  "verify.failing.total": 6,
   "version": "255.7-1.fc40"
 }
 ```

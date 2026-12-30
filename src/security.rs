@@ -11,12 +11,10 @@
 //! and on disk, for one-shot runs from a timer.
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Output;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use int_enum::IntEnum;
 use strum_macros::EnumString;
@@ -30,16 +28,10 @@ use crate::MachineStats;
 
 const CACHE_FILE_NAME: &str = "security_scores.json";
 
-/// Limit for each `systemd-analyze` run, so a hung bus or PID 1 can't stall
-/// every collector. Scoring normally takes well under a second.
-const ANALYZE_TIMEOUT: Duration = Duration::from_secs(30);
-
 #[derive(Error, Debug)]
 pub enum MonitordSecurityError {
     #[error("Failed to execute systemd-analyze: {0}")]
     CommandError(String),
-    #[error("systemd-analyze did not finish within {0:?}")]
-    Timeout(Duration),
     #[error("systemd-analyze {args} failed ({status}): {stderr}")]
     AnalyzeFailed {
         args: String,
@@ -285,58 +277,8 @@ fn parse_analyzer_version(stdout: &str) -> Option<String> {
     Some(version.to_string())
 }
 
-/// `Command::output()`, but killing the process once `timeout` has passed.
-///
-/// Not `tokio::process`, as that would add a dependency.
-fn output_with_timeout(
-    command: &mut Command,
-    timeout: Duration,
-) -> Result<Output, MonitordSecurityError> {
-    fn read_all(mut pipe: impl Read + Send + 'static) -> JoinHandle<std::io::Result<Vec<u8>>> {
-        std::thread::spawn(move || {
-            let mut content = Vec::new();
-            pipe.read_to_end(&mut content).map(|_| content)
-        })
-    }
-    fn join(reader: JoinHandle<std::io::Result<Vec<u8>>>) -> std::io::Result<Vec<u8>> {
-        reader
-            .join()
-            .unwrap_or_else(|_| Err(std::io::Error::other("output reader panicked")))
-    }
-    let command_error = |err: std::io::Error| MonitordSecurityError::CommandError(err.to_string());
-
-    let deadline = Instant::now() + timeout;
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(command_error)?;
-    // Read while it runs: it would block forever on a full pipe otherwise
-    let stdout = child.stdout.take().map(read_all);
-    let stderr = child.stderr.take().map(read_all);
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(command_error)? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            // Fails only if it exited just now; either way wait() reaps it
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(MonitordSecurityError::Timeout(timeout));
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    let collect = |reader: Option<_>| reader.map_or(Ok(Vec::new()), join).map_err(command_error);
-    Ok(Output {
-        status,
-        stdout: collect(stdout)?,
-        stderr: collect(stderr)?,
-    })
-}
-
 fn run_analyze(args: &[&str]) -> Result<Output, MonitordSecurityError> {
-    output_with_timeout(Command::new("systemd-analyze").args(args), ANALYZE_TIMEOUT)
+    crate::analyze::run(args).map_err(|err| MonitordSecurityError::CommandError(err.to_string()))
 }
 
 fn analyze_failed(args: &str, output: &Output) -> MonitordSecurityError {
@@ -596,25 +538,6 @@ mod tests {
         assert!(one.is_empty());
         let two = parse_checks(b"[]\n", &names(&["a.service", "b.service"])).expect("two gone");
         assert!(two.is_empty());
-    }
-
-    #[test]
-    fn test_output_with_timeout() {
-        // More than a pipe holds, so this hangs unless output is read as it runs
-        let output = output_with_timeout(
-            Command::new("sh").args(["-c", "head -c 300000 /dev/zero; echo oops >&2; exit 3"]),
-            Duration::from_secs(20),
-        )
-        .expect("command finishes");
-        assert_eq!(output.stdout.len(), 300_000);
-        assert_eq!(output.stderr, b"oops\n");
-        assert_eq!(output.status.code(), Some(3));
-
-        let started = Instant::now();
-        let result =
-            output_with_timeout(Command::new("sleep").arg("60"), Duration::from_millis(50));
-        assert!(matches!(result, Err(MonitordSecurityError::Timeout(_))));
-        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     #[test]
