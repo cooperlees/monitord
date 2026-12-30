@@ -46,6 +46,7 @@ pub mod networkd;
 pub mod pid1;
 pub mod report;
 pub mod report_collector;
+pub mod security;
 pub mod system;
 pub mod timer;
 pub mod unit_constants;
@@ -184,6 +185,9 @@ pub struct MachineStats {
     pub boot_blame: Option<boot::BootBlameStats>,
     /// Unit verification error statistics
     pub verify_stats: Option<verify::VerifyStats>,
+    /// Per-service `systemd-analyze security` exposure scores
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security_stats: Option<security::SecurityStats>,
     /// Which transport served each collector on the last run.
     pub varlink_usage: VarlinkUsage,
 }
@@ -210,6 +214,9 @@ pub struct MonitordStats {
     pub boot_blame: Option<boot::BootBlameStats>,
     /// Unit verification error statistics
     pub verify_stats: Option<verify::VerifyStats>,
+    /// Per-service `systemd-analyze security` exposure scores
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security_stats: Option<security::SecurityStats>,
     /// End-to-end duration of the last stat collection run in milliseconds.
     pub stat_collection_run_time_ms: f64,
     /// Per-collector timings from the last run, sorted slowest first. Empty
@@ -729,6 +736,22 @@ pub async fn stat_collector(
             });
         }
 
+        // systemd-analyze reads the services over D-Bus whatever the varlink
+        // settings, so like dbus_stats this records no varlink_usage gauge.
+        if config.security.enabled {
+            spawn_timed(
+                &mut join_set,
+                "security",
+                collect_start_time,
+                crate::security::update_security_stats(
+                    Arc::clone(&config),
+                    manager_describe.clone(),
+                    Arc::clone(&dbus_cell),
+                    locked_machine_stats.clone(),
+                ),
+            );
+        }
+
         // Always varlink with no D-Bus fallback, so like pid1 it records no
         // varlink_usage gauge.
         if config.report.collect {
@@ -814,6 +837,7 @@ pub async fn stat_collector(
             monitord_stats.dbus_stats = machine_stats.dbus_stats.clone();
             monitord_stats.boot_blame = machine_stats.boot_blame.clone();
             monitord_stats.verify_stats = machine_stats.verify_stats.clone();
+            monitord_stats.security_stats = machine_stats.security_stats.clone();
             monitord_stats.varlink_usage = machine_stats.varlink_usage.clone();
             set_stat_collection_run_time(&mut monitord_stats, elapsed_runtime);
             report_state

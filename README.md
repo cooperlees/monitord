@@ -46,6 +46,8 @@ monitord ... know how happy your systemd is! 😊
     `/run/systemd/report/`, used by the opt-in `[report] collect`): v260+.
     Which sources exist depends on the distro and which `systemd-report-*.socket`
     units are enabled
+- systemd v250+ for the opt-in `[security]` scores, which use
+  `systemd-analyze security --json`
 
 ## What does monitord monitor?
 
@@ -61,6 +63,7 @@ monitord collects systemd health metrics via D-Bus (and optionally Varlink) and 
 - **D-Bus daemon stats** — connection counts, match rules, and per-peer/per-cgroup/per-user breakdowns (dbus-broker and dbus-daemon)
 - **Containers** — recursively collects the same metrics from containers registered with `systemd-machined` (e.g. systemd-nspawn; VMs are skipped)
 - **Unit verification** — runs `systemd-analyze verify` and reports failing unit counts by type
+- **Security exposure** — runs `systemd-analyze security` and reports each service's exposure score, cached as scores rarely change (see [Security exposure scores](#security-exposure-scores))
 - **systemd-report sources** — opt-in pass-through of every other `io.systemd.Metrics` source in `/run/systemd/report/` (systemd v260+, see [systemd-report sources](#systemd-report-sources))
 
 ## Run Modes
@@ -344,6 +347,28 @@ enabled = false
 [verify.blocklist]
 # noisy.service
 # broken.timer
+
+# Exposure scores from systemd-analyze security (systemd v250+), 0.0 (best) to
+# 10.0 (worst), for every loaded long-running service
+# Disabled by default
+[security]
+enabled = false
+# Also report which checks each service fails. Up to ~80 keys per service
+failed_checks = false
+# Scores are cached until systemd reloads its units, for at most this many
+# seconds. 0 turns the cache off
+cache_max_age_secs = 3600
+# Directory where the cache file is stored (optional)
+# Defaults to /run/monitord if not set; avoid world-writable dirs like /tmp when running privileged
+# cache_dir = /run/monitord
+
+# Optional: only report specific services (if empty, all are reported)
+[security.allowlist]
+# example.service
+
+# Optional: never report specific services
+[security.blocklist]
+# noisy.service
 ```
 
 When using the provided `monitord.service`, systemd creates `/run/monitord` via
@@ -370,10 +395,10 @@ useradd --system --no-create-home monitord
 |---|---|---|
 | `User=monitord` | Runs as its own unprivileged user. | Host stats need no privileges. |
 | `CapabilityBoundingSet=` (empty) | No process in the service can ever hold a capability. | Only machine collection needs any (see [Permissions](#permissions)). |
-| `NoNewPrivileges=yes` | setuid/setgid binaries and file capabilities give nothing. | The only thing executed is `systemd-analyze`, for `[verify]`. |
+| `NoNewPrivileges=yes` | setuid/setgid binaries and file capabilities give nothing. | The only thing executed is `systemd-analyze`, for `[verify]` and `[security]`. |
 | `PrivateUsers=yes` | Own user namespace, so no privileges over host processes. | No capabilities are used. The machine drop-ins turn it off. |
 | `RestrictSUIDSGID=yes` | Can't create setuid/setgid files. | Never does. |
-| `ProtectSystem=strict` | The whole filesystem is read-only except `/dev`, `/proc`, `/sys` and `RuntimeDirectory=`. | Only the boot blame cache is written, to `/run/monitord`. |
+| `ProtectSystem=strict` | The whole filesystem is read-only except `/dev`, `/proc`, `/sys` and `RuntimeDirectory=`. | Only the boot blame and security score caches are written, to `/run/monitord`. |
 | `ProtectHome=read-only` | `/home`, `/root` and `/run/user` are read-only. | `yes` would hide binaries that units run from `/home`, and `[verify]` would report those units as broken. |
 | `PrivateTmp=yes` | Own `/tmp` and `/var/tmp`. | **Required** with `ProtectSystem=strict` for `[verify]`: without a writable temp dir `systemd-analyze` exits before checking anything. |
 | `PrivateDevices=yes` | Only pseudo devices such as `/dev/null`. | No device access needed. |
@@ -403,6 +428,74 @@ useradd --system --no-create-home monitord
 
 Collecting from machines needs capabilities and some of the sandbox relaxed. The
 drop-ins are in [Permissions](#permissions) and score 1.4 (D-Bus) and 1.9 (varlink).
+
+## Security exposure scores
+
+With `[security] enabled = true`, monitord reports the `systemd-analyze security` score of
+every loaded long-running service on the host. Services inside machines are not scored.
+It needs systemd v250+.
+
+- `security.services.<unit>.exposure`: 0.0 (best) to 10.0 (worst)
+- `security.services.<unit>.predicate`: systemd's rating of the score. 0 = unknown,
+  1 = PERFECT, 2 = SAFE, 3 = OK, 4 = MEDIUM, 5 = EXPOSED, 6 = UNSAFE, 7 = DANGEROUS
+- `security.services.<unit>.failed_checks.<check>`: what each failed check adds to the
+  exposure. Only with `failed_checks = true`
+- `security.analyzer_version`: version of the `systemd-analyze` used. Its checks change
+  between releases, so compare scores from the same version
+
+Example for one service, with `failed_checks = true` and trimmed to 3 of its 27 failed
+checks. As `json-flat`:
+
+```json
+{
+  "security.analyzer_version": "261.3-0ubuntu3",
+  "security.services.chrony.service.exposure": 3.7,
+  "security.services.chrony.service.failed_checks.NoNewPrivileges": 0.2,
+  "security.services.chrony.service.failed_checks.PrivateDevices": 0.2,
+  "security.services.chrony.service.failed_checks.PrivateNetwork": 0.5,
+  "security.services.chrony.service.predicate": 3
+}
+```
+
+As `json` or `json-pretty`:
+
+```json
+{
+  "security_stats": {
+    "analyzer_version": "261.3-0ubuntu3",
+    "services": {
+      "chrony.service": {
+        "exposure": 3.7,
+        "predicate": 3,
+        "failed_checks": {
+          "NoNewPrivileges": 0.2,
+          "PrivateDevices": 0.2,
+          "PrivateNetwork": 0.5
+        }
+      }
+    }
+  }
+}
+```
+
+Check names are systemd's own `json_field` values, passed through unchanged. Some contain
+odd characters, such as the stray `)` that systemd 261 puts at the end of
+`CapabilityBoundingSet_CAP_NET_BIND_SERVICE_BROADCAST_RAW)`.
+
+Scores are cached in memory and in `<cache_dir>/security_scores.json`. They are collected
+again after a `daemon-reload` or `daemon-reexec`, a reboot, a change to `[security]`, or
+`cache_max_age_secs`. A service first loaded without a reload can therefore take up to
+`cache_max_age_secs` to show up, and one that was unloaded as long to go away.
+
+What a score does not tell you:
+
+- Resource limits are ignored: a service with unbounded memory and tasks can score well
+- Commands with a `+` prefix run without the sandbox, but don't affect the score
+- Sandboxing a service applies to itself is not seen, and its IPC access is not checked
+- It is a weighted sum: good for spotting regressions, not as an absolute bar
+
+`systemd-analyze` reads the services over D-Bus, whatever `[varlink]` is set to. That is not a
+fallback, so `no_fallback = true` does not stop it. Each run is killed after 30 seconds.
 
 ## systemd-report integration
 
@@ -609,6 +702,9 @@ they are not repeated below.
   "collector_timings.pid1.elapsed_ms": 0.94,
   "collector_timings.pid1.start_offset_ms": 0.1,
   "collector_timings.pid1.success": 1,
+  "collector_timings.security.elapsed_ms": 0.42,
+  "collector_timings.security.start_offset_ms": 0.12,
+  "collector_timings.security.success": 1,
   "collector_timings.system_state.elapsed_ms": 2.38,
   "collector_timings.system_state.start_offset_ms": 0.12,
   "collector_timings.system_state.success": 1,
@@ -685,6 +781,10 @@ they are not repeated below.
   "report.io.systemd.Basic.metrics.OSRelease.ID": "fedora",
   "report.io.systemd.Basic.metrics.PressureAvg10.resource_cpu.type_some": 0.92041015625,
   "report.io.systemd.Basic.up": 1,
+  "security.analyzer_version": "255.7-1.fc40",
+  "security.services.chronyd.service.exposure": 3.7,
+  "security.services.chronyd.service.failed_checks.PrivateNetwork": 0.5,
+  "security.services.chronyd.service.predicate": 3,
   "services.chronyd.service.active_enter_timestamp": 1683556542382710,
   "services.chronyd.service.active_exit_timestamp": 0,
   "services.chronyd.service.cpuusage_nsec": 328951000,

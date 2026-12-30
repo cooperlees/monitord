@@ -37,6 +37,11 @@ enabled = false
 [verify.allowlist]
 # example.service
 
+[security]
+enabled = false
+failed_checks = false
+cache_max_age_secs = 3600
+
 [machines.allowlist]
 fedora38
 
@@ -86,6 +91,13 @@ class BuildCiConfigsTest(unittest.TestCase):
         self.assertIn("enabled = true", boot)
         self.assertIn("cache_enabled = false", boot)
         self.assertNotIn("cache_enabled = true", boot)
+
+    def test_security_enabled_with_cache_off(self) -> None:
+        # Uncached, or the second run would read back the first one's scores.
+        security = section_body(self.dbus_conf, "[security]")
+        self.assertIn("enabled = true", security)
+        self.assertIn("failed_checks = true", security)
+        self.assertIn("cache_max_age_secs = 0", security)
 
     def test_verify_enabled_with_fixture_allowlist(self) -> None:
         # Enabled so enumeration parity is compared at all, restricted to the

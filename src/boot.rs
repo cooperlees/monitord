@@ -26,10 +26,10 @@ pub type BootBlameStats = HashMap<String, f64>;
 const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 const BOOT_BLAME_CACHE_SUFFIX: &str = "boot_blame.bin";
 
-type BootCacheResult<T> = std::result::Result<T, BootCacheError>;
+pub(crate) type BootCacheResult<T> = std::result::Result<T, BootCacheError>;
 
 #[derive(Debug, thiserror::Error)]
-enum BootCacheError {
+pub(crate) enum BootCacheError {
     #[error("boot cache I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("boot id from {BOOT_ID_PATH} was empty")]
@@ -48,7 +48,7 @@ fn cache_file_path(cache_dir: &Path, boot_id: &str) -> PathBuf {
     cache_dir.join(format!("{boot_id}.{BOOT_BLAME_CACHE_SUFFIX}"))
 }
 
-async fn get_boot_id() -> BootCacheResult<String> {
+pub(crate) async fn get_boot_id() -> BootCacheResult<String> {
     let boot_id = tokio::fs::read_to_string(BOOT_ID_PATH).await?;
     let boot_id = boot_id.trim().to_string();
     if boot_id.is_empty() {
