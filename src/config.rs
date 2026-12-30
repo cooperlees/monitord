@@ -290,6 +290,36 @@ impl Default for VerifyConfig {
     }
 }
 
+/// `[security]` section: `systemd-analyze security` exposure scores
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SecurityConfig {
+    pub enabled: bool,
+    /// Also report which checks each service fails. Off by default: systemd
+    /// has about 80 checks per service.
+    pub failed_checks: bool,
+    /// How long scores are reused while PID 1 has not reloaded its units.
+    /// 0 turns the cache off.
+    pub cache_max_age_secs: u64,
+    pub cache_dir: String,
+    /// Only report these services. Lowercased by the INI parser, so matched
+    /// case-insensitively.
+    pub allowlist: HashSet<String>,
+    /// Never report these services
+    pub blocklist: HashSet<String>,
+}
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        SecurityConfig {
+            enabled: false,
+            failed_checks: false,
+            cache_max_age_secs: 3600,
+            cache_dir: "/run/monitord".to_string(),
+            allowlist: HashSet::new(),
+            blocklist: HashSet::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct VarlinkConfig {
     /// Global varlink master switch. Each varlink-capable collector section
@@ -346,6 +376,7 @@ pub struct Config {
     pub dbus_stats: DBusStatsConfig,
     pub boot_blame: BootBlameConfig,
     pub verify: VerifyConfig,
+    pub security: SecurityConfig,
     pub varlink: VarlinkConfig,
     pub report: ReportConfig,
 }
@@ -560,6 +591,22 @@ impl TryFrom<Ini> for Config {
             config.verify.blocklist = verify_blocklist.keys().map(|s| s.to_string()).collect();
         }
 
+        // [security] section
+        config.security.enabled = read_config_bool(&ini_config, "security", "enabled")?;
+        config.security.failed_checks = read_config_bool(&ini_config, "security", "failed_checks")?;
+        if let Ok(Some(max_age)) = ini_config.getuint("security", "cache_max_age_secs") {
+            config.security.cache_max_age_secs = max_age;
+        }
+        if let Some(cache_dir) = ini_config.get("security", "cache_dir") {
+            config.security.cache_dir = cache_dir;
+        }
+        if let Some(allowlist) = config_map.get("security.allowlist") {
+            config.security.allowlist = allowlist.keys().map(|s| s.to_string()).collect();
+        }
+        if let Some(blocklist) = config_map.get("security.blocklist") {
+            config.security.blocklist = blocklist.keys().map(|s| s.to_string()).collect();
+        }
+
         // [varlink] section
         config.varlink.enabled = read_config_bool(&ini_config, "varlink", "enabled")?;
         if let Some(no_fallback) = read_config_optional_bool(&ini_config, "varlink", "no_fallback")?
@@ -667,6 +714,15 @@ const KNOWN_SECTION_KEYS: &[(&str, &[&str])] = &[
         ],
     ),
     ("verify", &["enabled", "varlink"]),
+    (
+        "security",
+        &[
+            "enabled",
+            "failed_checks",
+            "cache_max_age_secs",
+            "cache_dir",
+        ],
+    ),
     ("varlink", &["enabled", "no_fallback"]),
     ("report", &["enabled", "collect"]),
 ];
@@ -690,6 +746,8 @@ const DATA_SECTIONS: &[&str] = &[
     "boot.blocklist",
     "verify.allowlist",
     "verify.blocklist",
+    "security.allowlist",
+    "security.blocklist",
     "report.sources.allowlist",
     "report.sources.blocklist",
     "report.metrics.blocklist",
@@ -873,6 +931,18 @@ bar.service
 [verify]
 enabled = true
 varlink = false
+
+[security]
+enabled = true
+failed_checks = true
+cache_max_age_secs = 60
+cache_dir = /tmp/monitord-test
+
+[security.allowlist]
+Foo.service
+
+[security.blocklist]
+bar.service
 
 [varlink]
 enabled = true
@@ -1190,6 +1260,14 @@ varlink = false
                 varlink: false,
                 allowlist: HashSet::new(),
                 blocklist: HashSet::new(),
+            },
+            security: SecurityConfig {
+                enabled: true,
+                failed_checks: true,
+                cache_max_age_secs: 60,
+                cache_dir: "/tmp/monitord-test".to_string(),
+                allowlist: HashSet::from([String::from("foo.service")]),
+                blocklist: HashSet::from([String::from("bar.service")]),
             },
             varlink: VarlinkConfig {
                 enabled: true,

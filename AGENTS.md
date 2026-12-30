@@ -70,6 +70,7 @@ Single-crate project (both library and binary). The binary (`main.rs`) parses CL
 - `timer.rs` — Timer unit statistics
 - `machines.rs` — Container stats; recursively opens D-Bus connections to each container and collects the same stat types
 - `dbus_stats.rs` — D-Bus daemon statistics (supports both dbus-broker and dbus-daemon)
+- `security.rs` — `systemd-analyze security` exposure scores, cached in memory and on disk
 - `dbus/` — Auto-generated zbus proxy interfaces (via `zbus-xmlgen`); do not hand-edit
 
 ### Run Modes

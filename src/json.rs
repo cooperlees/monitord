@@ -517,6 +517,42 @@ fn flatten_verify_stats(
     flat_stats
 }
 
+fn flatten_security_stats(
+    optional_security_stats: &Option<crate::security::SecurityStats>,
+    key_prefix: &str,
+) -> BTreeMap<String, serde_json::Value> {
+    let mut flat_stats: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    let security_stats = match optional_security_stats {
+        Some(ss) => ss,
+        None => {
+            debug!("Skipping flattening security stats as we got None ...");
+            return flat_stats;
+        }
+    };
+
+    let base_metric_name = gen_base_metric_key(key_prefix, "security");
+    flat_stats.insert(
+        format!("{base_metric_name}.analyzer_version"),
+        security_stats.analyzer_version.clone().into(),
+    );
+    for (unit, service) in &security_stats.services {
+        let service_key = format!("{base_metric_name}.services.{unit}");
+        flat_stats.insert(format!("{service_key}.exposure"), service.exposure.into());
+        flat_stats.insert(
+            format!("{service_key}.predicate"),
+            (service.predicate as u64).into(),
+        );
+        for (check, exposure) in service.failed_checks.iter().flatten() {
+            flat_stats.insert(
+                format!("{service_key}.failed_checks.{check}"),
+                (*exposure).into(),
+            );
+        }
+    }
+
+    flat_stats
+}
+
 fn flatten_report(
     optional_report: &Option<crate::report_collector::ReportStats>,
     key_prefix: &str,
@@ -714,6 +750,10 @@ fn flatten_stats(
     flat_stats.extend(flatten_dbus_stats(&stats_struct.dbus_stats, key_prefix));
     flat_stats.extend(flatten_boot_blame(&stats_struct.boot_blame, key_prefix));
     flat_stats.extend(flatten_verify_stats(&stats_struct.verify_stats, key_prefix));
+    flat_stats.extend(flatten_security_stats(
+        &stats_struct.security_stats,
+        key_prefix,
+    ));
     flat_stats.extend(flatten_report(&stats_struct.report, key_prefix));
     flat_stats
 }
@@ -820,6 +860,10 @@ mod tests {
   "report.io.systemd.DiskSpace.colliding_metrics": 0,
   "report.io.systemd.DiskSpace.dropped_metrics": 0,
   "report.io.systemd.DiskSpace.up": 0,
+  "security.analyzer_version": "255.7-1.fc40",
+  "security.services.unittest.service.exposure": 9.6,
+  "security.services.unittest.service.failed_checks.PrivateDevices": 0.2,
+  "security.services.unittest.service.predicate": 6,
   "services.unittest.service.active_enter_timestamp": 0,
   "services.unittest.service.active_exit_timestamp": 0,
   "services.unittest.service.cpuusage_nsec": 0,
@@ -924,6 +968,17 @@ mod tests {
             verify_stats: Some(crate::verify::VerifyStats {
                 total: 3,
                 by_type: HashMap::from([("service".to_string(), 2), ("slice".to_string(), 1)]),
+            }),
+            security_stats: Some(crate::security::SecurityStats {
+                analyzer_version: "255.7-1.fc40".to_string(),
+                services: BTreeMap::from([(
+                    "unittest.service".to_string(),
+                    crate::security::ServiceSecurity {
+                        exposure: 9.6,
+                        predicate: crate::security::SecurityPredicate::UNSAFE,
+                        failed_checks: Some(BTreeMap::from([("PrivateDevices".to_string(), 0.2)])),
+                    },
+                )]),
             }),
             stat_collection_run_time_ms: 69.0,
             collector_timings: vec![
@@ -1061,7 +1116,7 @@ mod tests {
     #[test]
     fn test_flatten_map() {
         let json_flat_map = flatten_stats(&return_monitord_stats(), "");
-        assert_eq!(154, json_flat_map.len());
+        assert_eq!(158, json_flat_map.len());
     }
 
     #[test]

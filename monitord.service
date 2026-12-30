@@ -11,8 +11,9 @@ ExecStart=/usr/bin/monitord -c /etc/monitord.conf
 # Not DynamicUser=: dbus-daemon can't look up such users and drops them.
 User=monitord
 Group=monitord
-# /run/monitord holds the boot blame cache. Preserve it, as systemd would
-# otherwise delete it after every timer run and the cache would never be used.
+# /run/monitord holds the boot blame and security score caches. Preserve it, as
+# systemd would otherwise delete it after every timer run and they would never
+# be used.
 RuntimeDirectory=monitord
 RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes

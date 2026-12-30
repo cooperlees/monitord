@@ -511,7 +511,7 @@ fn lock_cache<V>(
 }
 
 /// What PID 1's `Manager.Describe` said about `UnitsLoadTimestamp`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UnitsLoad {
     /// Describe was not available this cycle (no varlink, or it failed).
     #[default]

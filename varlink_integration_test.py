@@ -385,7 +385,7 @@ def build_ci_configs(conf_text: str) -> tuple[str, str]:
     The stock config tracks units that do not exist in the container, so point
     the state_stats allowlist and [services] at real fixture units instead. The
     timers allowlist is emptied so per-timer stats are compared too, boot blame
-    is switched on with its cache off, and verify is switched on restricted to
+    is switched on with its cache off (as is security), and verify is switched on restricted to
     the fixture units so analyze stays fast. Full enumeration parity is checked
     separately from the `verify enumerated ...` debug lines, so the comparison
     still covers enumeration without analyze running over every unit. All of
@@ -453,6 +453,13 @@ def build_ci_configs(conf_text: str) -> tuple[str, str]:
             # Verify ships disabled, so neither path collects it by default
             # and the comparison would say nothing about enumeration parity.
             line = "enabled = true"
+        elif section == "[security]" and line.strip() == "enabled = false":
+            line = "enabled = true"
+        elif section == "[security]" and line.strip() == "failed_checks = false":
+            line = "failed_checks = true"
+        elif section == "[security]" and line.strip().startswith("cache_max_age_secs"):
+            # Off for the same reason as the boot blame cache above.
+            line = "cache_max_age_secs = 0"
         dbus_lines.append(line)
 
     # renamed maps name -> section, so the message says which section to
@@ -778,6 +785,40 @@ def assert_machine_fetch_counters(dbus_stats: Stats, varlink_stats: Stats) -> No
             print(f"PASS: {machine} {path_name} path D-Bus traffic pinned {counters}")
 
 
+def assert_security_cache(container: str) -> None:
+    step("Asserting security scores are collected, cached and dropped on reload")
+    cache_dir = "/tmp/monitord-security-ci"
+    conf = docker_exec(container, "cat", VARLINK_CONF).replace(
+        "cache_max_age_secs = 0",
+        f"cache_max_age_secs = 3600\ncache_dir = {cache_dir}",
+    )
+    path = "/tmp/monitord-security-ci.conf"
+    write_container_file(container, path, conf)
+    docker_exec(container, "rm", "-rf", cache_dir)
+
+    marker = "Collecting security scores with systemd-analyze"
+    for description, reload, collects in (
+        ("first run", False, True),
+        ("second run", False, False),
+        ("run after daemon-reload", True, True),
+    ):
+        if reload:
+            docker_exec(container, "systemctl", "daemon-reload")
+        stats, log = run_monitord(container, path)
+        scores = [
+            key
+            for key in stats
+            if key.startswith("monitord.security.services.") and key.endswith(".exposure")
+        ]
+        if not scores:
+            raise SystemExit(f"FAIL: {description} reported no security scores")
+        if not any(".failed_checks." in key for key in stats):
+            raise SystemExit(f"FAIL: {description} reported no failed security checks")
+        if (marker in log) != collects:
+            raise SystemExit(f"FAIL: {description}: expected collecting={collects}")
+        print(f"PASS: {description}: {len(scores)} scores, collected={collects}")
+
+
 def assert_dead_bus_run(container: str) -> None:
     step("Asserting a varlink-only run survives a dead bus (lazy D-Bus)")
     # The headline claim of lazy D-Bus: with the bus pointed at a socket
@@ -801,6 +842,8 @@ def assert_dead_bus_run(container: str) -> None:
             "[networkd]\nenabled = true\nvarlink = false",
         )
         .replace("[verify]\nenabled = true", "[verify]\nenabled = false")
+        # Likewise systemd-analyze security.
+        .replace("[security]\nenabled = true", "[security]\nenabled = false")
         # no_fallback=true turns every fallback into a loud failure, so
         # this run proves the enabled collectors are varlink-clean rather
         # than silently D-Bus-served. The dead bus address doubles the
@@ -1877,6 +1920,7 @@ def main() -> None:
     compare_outputs(dbus_stats, varlink_stats)
     assert_machine_fetch_counters(dbus_stats, varlink_stats)
     assert_dead_bus_run(args.container)
+    assert_security_cache(args.container)
     assert_capability_matrix(args.container, repo)
     assert_connector_caching(args.container)
     assert_service_details_cache(args.container)
