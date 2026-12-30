@@ -276,6 +276,11 @@ pub struct VerifyConfig {
     /// switch is on. Default true: set false to keep this collector on
     /// D-Bus while the rest move to varlink.
     pub varlink: bool,
+    /// How long results are reused while PID 1 has not reloaded its units.
+    /// 0 turns the cache off. Shorter than for `[security]`, as some problems
+    /// come and go without a reload, such as a missing binary.
+    pub cache_max_age_secs: u64,
+    pub cache_dir: String,
     pub allowlist: HashSet<String>,
     pub blocklist: HashSet<String>,
 }
@@ -284,6 +289,8 @@ impl Default for VerifyConfig {
         VerifyConfig {
             enabled: false,
             varlink: true,
+            cache_max_age_secs: 600,
+            cache_dir: "/run/monitord".to_string(),
             allowlist: HashSet::new(),
             blocklist: HashSet::new(),
         }
@@ -603,6 +610,12 @@ impl TryFrom<Ini> for Config {
         if let Some(varlink) = read_config_optional_bool(&ini_config, "verify", "varlink")? {
             config.verify.varlink = varlink;
         }
+        if let Ok(Some(max_age)) = ini_config.getuint("verify", "cache_max_age_secs") {
+            config.verify.cache_max_age_secs = max_age;
+        }
+        if let Some(cache_dir) = ini_config.get("verify", "cache_dir") {
+            config.verify.cache_dir = cache_dir;
+        }
         if let Some(verify_allowlist) = config_map.get("verify.allowlist") {
             config.verify.allowlist = verify_allowlist.keys().map(|s| s.to_string()).collect();
         }
@@ -732,7 +745,10 @@ const KNOWN_SECTION_KEYS: &[(&str, &[&str])] = &[
             "num_slowest_units",
         ],
     ),
-    ("verify", &["enabled", "varlink"]),
+    (
+        "verify",
+        &["enabled", "varlink", "cache_max_age_secs", "cache_dir"],
+    ),
     (
         "security",
         &[
@@ -950,6 +966,8 @@ bar.service
 [verify]
 enabled = true
 varlink = false
+cache_max_age_secs = 30
+cache_dir = /tmp/monitord-test
 
 [security]
 enabled = true
@@ -1277,6 +1295,8 @@ varlink = false
             verify: VerifyConfig {
                 enabled: true,
                 varlink: false,
+                cache_max_age_secs: 30,
+                cache_dir: "/tmp/monitord-test".to_string(),
                 allowlist: HashSet::new(),
                 blocklist: HashSet::new(),
             },

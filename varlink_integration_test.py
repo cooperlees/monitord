@@ -111,6 +111,9 @@ MIXED_CASE_FIXTURE_SERVICE = "MonitordMixedCase.service"
 # Both have an unknown key for verify to report. systemd-analyze splits names at
 # a colon, so verify has to leave the second one out.
 VERIFY_FIXTURE_SERVICES = ("monitord-verify-ci.service", "monitord-verify:ci.service")
+# Runs a binary that only root can look up, which is not a failure (#257)
+VERIFY_HIDDEN_SERVICE = "monitord-verify-hidden.service"
+VERIFY_HIDDEN_DIR = "/root/monitord-verify-ci"
 CGROUP_FIXTURE_UNIT = """[Unit]
 Description=monitord cgroupfs fixture: all accounting on plus memory limits
 
@@ -390,7 +393,7 @@ def build_ci_configs(conf_text: str) -> tuple[str, str]:
     The stock config tracks units that do not exist in the container, so point
     the state_stats allowlist and [services] at real fixture units instead. The
     timers allowlist is emptied so per-timer stats are compared too, boot blame
-    is switched on with its cache off (as is security), and verify is switched on restricted to
+    is switched on with its cache off (as are security and verify), and verify is restricted to
     the fixture units so analyze stays fast. Full enumeration parity is checked
     separately from the `verify enumerated ...` debug lines, so the comparison
     still covers enumeration without analyze running over every unit. All of
@@ -416,6 +419,7 @@ def build_ci_configs(conf_text: str) -> tuple[str, str]:
                 dbus_lines.append("dbus-broker.service")
                 dbus_lines.append("kmod-static-nodes.service")
                 dbus_lines.extend(VERIFY_FIXTURE_SERVICES)
+                dbus_lines.append(VERIFY_HIDDEN_SERVICE)
                 continue
         elif section == "[verify.allowlist]":
             # Drop the stock body: the fixture allowlist above replaces it,
@@ -468,7 +472,7 @@ def build_ci_configs(conf_text: str) -> tuple[str, str]:
             line = "enabled = true"
         elif section == "[security]" and line.strip() == "failed_checks = false":
             line = "failed_checks = true"
-        elif section == "[security]" and line.strip().startswith("cache_max_age_secs"):
+        elif section in ("[verify]", "[security]") and line.strip().startswith("cache_max_age_secs"):
             # Off for the same reason as the boot blame cache above.
             line = "cache_max_age_secs = 0"
         dbus_lines.append(line)
@@ -686,8 +690,18 @@ def install_verify_fixtures(container: str) -> None:
             f"/run/systemd/system/{service}",
             "[Service]\nExecStart=/usr/bin/sleep infinity\nMonitordBogusKey=1\n",
         )
+    docker_exec(container, "install", "-d", "-m", "0700", VERIFY_HIDDEN_DIR)
+    # Unlinks first, as a reused container still runs the old copy
+    docker_exec(
+        container, "cp", "--remove-destination", "/usr/bin/sleep", f"{VERIFY_HIDDEN_DIR}/sleep"
+    )
+    write_container_file(
+        container,
+        f"/run/systemd/system/{VERIFY_HIDDEN_SERVICE}",
+        f"[Service]\nExecStart={VERIFY_HIDDEN_DIR}/sleep infinity\n",
+    )
     docker_exec(container, "systemctl", "daemon-reload")
-    docker_exec(container, "systemctl", "start", *VERIFY_FIXTURE_SERVICES)
+    docker_exec(container, "systemctl", "start", *VERIFY_FIXTURE_SERVICES, VERIFY_HIDDEN_SERVICE)
 
 
 def assert_verify_failures(container: str, outputs: dict[str, Stats]) -> None:
@@ -704,13 +718,25 @@ def assert_verify_failures(container: str, outputs: dict[str, Stats]) -> None:
     # used to make systemd-analyze exit before checking anything.
     path = "/run/monitord-verify-ci.conf"
     conf = "[monitord]\noutput_format = json-flat\n[units]\nenabled = false\n"
-    write_container_file(container, path, conf + "[verify]\nenabled = true\n")
+    conf += "[verify]\nenabled = true\ncache_max_age_secs = 0\n"
+    write_container_file(container, path, conf)
     monitord = f"{CONTAINER_TARGET_DIR}/release/monitord"
     success_key = "collector_timings.verify.success"
     stats = json.loads(docker("exec", "--user", "nobody", container, monitord, "-c", path))
     if stats.get(success_key) != 1 or not stats.get("verify.failing.service"):
         raise SystemExit(f"FAIL: unprivileged verify over all units: {stats}")
     print(f"PASS: unprivileged: {stats['verify.failing.total']} failing units")
+
+    # systemd-analyze can't look up this one's binary as nobody and exits
+    # non-zero. That is neither a failing unit nor a failed collector.
+    hidden_path = "/run/monitord-verify-hidden-ci.conf"
+    write_container_file(
+        container, hidden_path, f"{conf}[verify.allowlist]\n{VERIFY_HIDDEN_SERVICE}\n"
+    )
+    stats = json.loads(docker("exec", "--user", "nobody", container, monitord, "-c", hidden_path))
+    if stats.get(success_key) != 1 or stats.get("verify.failing.total") != 0:
+        raise SystemExit(f"FAIL: unit with a hidden binary: {stats}")
+    print("PASS: unprivileged: a binary only root can look up is not a failure")
 
     # Without a writable temp dir systemd-analyze gives up early. That has to
     # show as a failed collector, not as 0 failures.
@@ -867,18 +893,19 @@ def assert_machine_fetch_counters(dbus_stats: Stats, varlink_stats: Stats) -> No
             print(f"PASS: {machine} {path_name} path D-Bus traffic pinned {counters}")
 
 
-def assert_security_cache(container: str) -> None:
-    step("Asserting security scores are collected, cached and dropped on reload")
-    cache_dir = "/tmp/monitord-security-ci"
+def assert_reload_caches(container: str) -> None:
+    step("Asserting security scores and verify stats are cached and dropped on reload")
+    cache_dir = "/tmp/monitord-reload-cache-ci"
     conf = docker_exec(container, "cat", VARLINK_CONF).replace(
         "cache_max_age_secs = 0",
         f"cache_max_age_secs = 3600\ncache_dir = {cache_dir}",
     )
-    path = "/tmp/monitord-security-ci.conf"
+    path = "/tmp/monitord-reload-cache-ci.conf"
     write_container_file(container, path, conf)
     docker_exec(container, "rm", "-rf", cache_dir)
 
-    marker = "Collecting security scores with systemd-analyze"
+    markers = ("Collecting security scores with systemd-analyze", "verify checks ")
+    verify_keys = None
     for description, reload, collects in (
         ("first run", False, True),
         ("second run", False, False),
@@ -896,8 +923,13 @@ def assert_security_cache(container: str) -> None:
             raise SystemExit(f"FAIL: {description} reported no security scores")
         if not any(".failed_checks." in key for key in stats):
             raise SystemExit(f"FAIL: {description} reported no failed security checks")
-        if (marker in log) != collects:
-            raise SystemExit(f"FAIL: {description}: expected collecting={collects}")
+        for marker in markers:
+            if (marker in log) != collects:
+                raise SystemExit(f"FAIL: {description}: expected {marker!r} in log={collects}")
+        found = {k: v for k, v in stats.items() if ".verify.failing." in k or k.endswith("varlink_usage.verify")}
+        verify_keys = verify_keys or found
+        if len(found) < 3 or found != verify_keys:
+            raise SystemExit(f"FAIL: {description}: verify stats {found}, first run {verify_keys}")
         print(f"PASS: {description}: {len(scores)} scores, collected={collects}")
 
 
@@ -909,10 +941,10 @@ def assert_dead_bus_run(container: str) -> None:
     # Only collectors with a varlink or non-D-Bus path are enabled here:
     # networkd is forced onto the file fallback (`varlink = false`) with
     # its ifindex map from sysfs (no bus), dbus_stats is D-Bus-only by
-    # design, and verify's `systemd-analyze` subprocess talks to the bus
-    # itself. machines stays enabled: enumeration must come from machined's
-    # varlink List, since the host bus is dead (each container is still
-    # reached on its own bus or varlink, which this run does not break).
+    # design, and verify gets its own run below. machines stays enabled:
+    # enumeration must come from machined's varlink List, since the host bus
+    # is dead (each container is still reached on its own bus or varlink,
+    # which this run does not break).
     dead_conf = (
         docker_exec(container, "cat", VARLINK_CONF)
         .replace(
@@ -924,7 +956,7 @@ def assert_dead_bus_run(container: str) -> None:
             "[networkd]\nenabled = true\nvarlink = false",
         )
         .replace("[verify]\nenabled = true", "[verify]\nenabled = false")
-        # Likewise systemd-analyze security.
+        # systemd-analyze security reads the services over D-Bus.
         .replace("[security]\nenabled = true", "[security]\nenabled = false")
         # no_fallback=true turns every fallback into a loud failure, so
         # this run proves the enabled collectors are varlink-clean rather
@@ -976,6 +1008,32 @@ def assert_dead_bus_run(container: str) -> None:
     ]
     if missing:
         raise SystemExit(f"FAIL: dead-bus run did not enumerate machines {missing}")
+
+    # verify and security ask PID 1 for their cache key. That has to follow
+    # their own varlink setting, not [system-state]'s. verify needs no bus at
+    # all, and as root `systemd-analyze security` uses PID 1's private socket.
+    # The version collector does need the bus here, so it is expected to fail.
+    cache_dir = "/tmp/monitord-dead-bus-cache-ci"
+    docker_exec(container, "rm", "-rf", cache_dir)
+    cached = f"enabled = true\ncache_max_age_secs = 600\ncache_dir = {cache_dir}\n"
+    conf = "[monitord]\noutput_format = json-flat\n"
+    conf += "dbus_address = unix:path=/nonexistent/monitord-test-bus\n"
+    conf += "[units]\nenabled = false\n[varlink]\nenabled = true\n"
+    conf += "[system-state]\nenabled = false\nvarlink = false\n"
+    conf += f"[verify]\n{cached}[security]\n{cached}"
+    path = "/tmp/monitord-dead-bus-cache-ci.conf"
+    write_container_file(container, path, conf)
+    for description in ("collecting", "cached"):
+        stats, log = run_monitord(container, path)
+        for name in ("verify", "security"):
+            if stats.get(f"collector_timings.{name}.success") != 1:
+                raise SystemExit(f"FAIL: {name} failed with a dead bus ({description})\n{log}")
+        if "No UnitsLoadTimestamp" in log:
+            raise SystemExit(f"FAIL: a cache key needed D-Bus ({description})\n{log}")
+        for marker in ("Using cached verify stats", "Using cached security scores"):
+            if (marker in log) != (description == "cached"):
+                raise SystemExit(f"FAIL: {description}: unexpected {marker!r} in log\n{log}")
+    print("PASS: verify and security need no D-Bus connection of monitord's own")
     print(
         "PASS: dead-bus run exited 0 with every enabled collector at success=1 "
         f"({managed} networkd interfaces via the file path, "
@@ -2006,7 +2064,7 @@ def main() -> None:
     compare_outputs(dbus_stats, varlink_stats)
     assert_machine_fetch_counters(dbus_stats, varlink_stats)
     assert_dead_bus_run(args.container)
-    assert_security_cache(args.container)
+    assert_reload_caches(args.container)
     assert_capability_matrix(args.container, repo)
     assert_connector_caching(args.container)
     assert_service_details_cache(args.container)

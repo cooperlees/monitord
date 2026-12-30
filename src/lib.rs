@@ -45,6 +45,7 @@ pub mod logging;
 pub mod machines;
 pub mod networkd;
 pub mod pid1;
+pub(crate) mod reload_cache;
 pub mod report;
 pub mod report_collector;
 pub mod security;
@@ -443,11 +444,15 @@ pub async fn stat_collector(
         // Making it deterministic would mean holding the units collector until
         // this resolves, which would put the collector that gates the cycle
         // behind an unrelated socket.
-        let manager_describe = config.use_varlink(&[config.system_state.varlink]).then(|| {
-            crate::varlink_system::shared_describe(
-                crate::varlink_system::MANAGER_SOCKET_PATH.into(),
-            )
-        });
+        //
+        // The verify and security caches use it too, each under its own varlink
+        // setting. It is lazy, so a cycle that doesn't need it sends nothing.
+        let shared_describe = crate::varlink_system::shared_describe(
+            crate::varlink_system::MANAGER_SOCKET_PATH.into(),
+        );
+        let manager_describe = config
+            .use_varlink(&[config.system_state.varlink])
+            .then(|| shared_describe.clone());
 
         // Likewise one io.systemd.Metrics.List per cycle: units and verify both
         // read it, and a second stream would make PID 1 walk every unit again.
@@ -693,7 +698,7 @@ pub async fn stat_collector(
 
         // `verify` and `boot_blame` decide their transport internally:
         // they take the shared cell and resolve it only on a D-Bus code
-        // path, so a varlink success or cache hit never connects.
+        // path, so a varlink success never connects.
         if config.boot_blame.enabled {
             let dbus_cell = Arc::clone(&dbus_cell);
             let config_clone = Arc::clone(&config);
@@ -717,24 +722,20 @@ pub async fn stat_collector(
         }
 
         if config.verify.enabled {
-            let dbus_cell = Arc::clone(&dbus_cell);
-            let config_clone = Arc::clone(&config);
-            let stats_clone = locked_machine_stats.clone();
-            let metrics = config
-                .use_varlink(&[config.verify.varlink])
-                .then(|| manager_metrics.clone());
-            spawn_timed(&mut join_set, "verify", collect_start_time, async move {
+            let use_varlink = config.use_varlink(&[config.verify.varlink]);
+            let metrics = use_varlink.then(|| manager_metrics.clone());
+            spawn_timed(
+                &mut join_set,
+                "verify",
+                collect_start_time,
                 crate::verify::update_verify_stats(
-                    dbus_cell,
-                    dbus_timeout,
-                    stats_clone,
-                    config_clone.verify.allowlist.clone(),
-                    config_clone.verify.blocklist.clone(),
+                    Arc::clone(&config),
+                    use_varlink.then(|| shared_describe.clone()),
+                    Arc::clone(&dbus_cell),
+                    locked_machine_stats.clone(),
                     metrics,
-                    config_clone.varlink.no_fallback,
-                )
-                .await
-            });
+                ),
+            );
         }
 
         // systemd-analyze reads the services over D-Bus whatever the varlink
@@ -746,7 +747,7 @@ pub async fn stat_collector(
                 collect_start_time,
                 crate::security::update_security_stats(
                     Arc::clone(&config),
-                    manager_describe.clone(),
+                    config.use_varlink(&[]).then(|| shared_describe.clone()),
                     Arc::clone(&dbus_cell),
                     locked_machine_stats.clone(),
                 ),

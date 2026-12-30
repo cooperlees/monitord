@@ -34,7 +34,9 @@ monitord ... know how happy your systemd is! 😊
     The units collector also reads `Manager.Describe`'s `UnitsLoadTimestamp`
     (in the IDL from v259) to key its cross-cycle `Unit.List` caches, so they
     work from boot and still see a `daemon-reexec`; without it they fall back
-    to `ReloadCount` and stay off until PID 1's first reload
+    to `ReloadCount` and stay off until PID 1's first reload.
+    The `[verify]` and `[security]` caches use the same timestamp. v258 doesn't
+    report it over varlink, so there they only expire by age
   - machined (`io.systemd.Machine.List` on
     `/run/systemd/machine/io.systemd.Machine`, used today for machine
     enumeration): v257+
@@ -62,7 +64,7 @@ monitord collects systemd health metrics via D-Bus (and optionally Varlink) and 
 - **Boot blame** — the N slowest units at boot, similar to `systemd-analyze blame`
 - **D-Bus daemon stats** — connection counts, match rules, and per-peer/per-cgroup/per-user breakdowns (dbus-broker and dbus-daemon)
 - **Containers** — recursively collects the same metrics from containers registered with `systemd-machined` (e.g. systemd-nspawn; VMs are skipped)
-- **Unit verification** — runs `systemd-analyze verify` and reports failing unit counts by type
+- **Unit verification** — runs `systemd-analyze verify` and reports failing unit counts by type, cached for 10 minutes by default
 - **Security exposure** — runs `systemd-analyze security` and reports each service's exposure score, cached as scores rarely change (see [Security exposure scores](#security-exposure-scores))
 - **systemd-report sources** — opt-in pass-through of every other `io.systemd.Metrics` source in `/run/systemd/report/` (systemd v260+, see [systemd-report sources](#systemd-report-sources))
 
@@ -335,9 +337,17 @@ io.systemd.Basic.TPM2
 io.systemd.Journal.HighPriorityMessage
 
 # Unit verification using systemd-analyze verify. Checks loaded units that have
-# a unit file, but not generated, transient or masked ones, or names with a colon
+# a unit file, but not generated, transient or masked ones, or names with a colon.
+# Binaries that monitord's user can't look up, such as in /root, are not checked
 [verify]
 enabled = false
+# Results are cached until systemd reloads its units, for at most this many
+# seconds. Unit files and binaries changed without a daemon-reload can take that
+# long to be noticed. 0 turns the cache off
+cache_max_age_secs = 600
+# Directory where the cache file is stored (optional)
+# Defaults to /run/monitord if not set; avoid world-writable dirs like /tmp when running privileged
+# cache_dir = /run/monitord
 
 # Optional: only verify specific units (if empty, all units are checked)
 [verify.allowlist]
@@ -399,7 +409,7 @@ useradd --system --no-create-home monitord
 | `NoNewPrivileges=yes` | setuid/setgid binaries and file capabilities give nothing. | The only thing executed is `systemd-analyze`, for `[verify]` and `[security]`. |
 | `PrivateUsers=yes` | Own user namespace, so no privileges over host processes. | No capabilities are used. The machine drop-ins turn it off. |
 | `RestrictSUIDSGID=yes` | Can't create setuid/setgid files. | Never does. |
-| `ProtectSystem=strict` | The whole filesystem is read-only except `/dev`, `/proc`, `/sys` and `RuntimeDirectory=`. | Only the boot blame and security score caches are written, to `/run/monitord`. |
+| `ProtectSystem=strict` | The whole filesystem is read-only except `/dev`, `/proc`, `/sys` and `RuntimeDirectory=`. | Only the boot blame, verify and security score caches are written, to `/run/monitord`. |
 | `ProtectHome=read-only` | `/home`, `/root` and `/run/user` are read-only. | `yes` would hide binaries that units run from `/home`, and `[verify]` would report those units as broken. |
 | `PrivateTmp=yes` | Own `/tmp` and `/var/tmp`. | **Required** with `ProtectSystem=strict` for `[verify]`: without a writable temp dir `systemd-analyze` exits before checking anything. |
 | `PrivateDevices=yes` | Only pseudo devices such as `/dev/null`. | No device access needed. |
@@ -1328,6 +1338,8 @@ false. Container collection additionally requires `[machines] varlink`. Timers h
 toggle of their own: they ride the units path and follow `[units] varlink`.
 `[system-state] varlink` also gates version collection, which shares the
 `Manager.Describe` call — including when `[system-state]` itself is disabled.
+The `[verify]` and `[security]` caches make that call too, to notice a reload. `[verify] varlink`
+decides it for the first, and the global switch alone for the second, which has no toggle.
 
 ### Metrics collected via Varlink
 

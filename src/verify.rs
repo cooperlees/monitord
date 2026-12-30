@@ -3,15 +3,20 @@
 //! Collects systemd unit verification errors by running `systemd-analyze verify`
 //! on every loaded unit with a unit file and parsing the output. Tracks counts of
 //! failing units by type.
+//!
+//! Checking takes 0.2s or more, so results are cached until PID 1 reloads its
+//! units or `cache_max_age_secs` passes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use thiserror::Error;
 use tokio::sync::RwLock;
 
-use crate::MachineStats;
+use crate::reload_cache::{Location, Memory, ReloadCache, Systemd};
+use crate::{CollectorTransport, MachineStats};
 
 #[derive(Error, Debug)]
 pub enum MonitordVerifyError {
@@ -242,6 +247,21 @@ fn verify_args(units_to_check: &[String]) -> Vec<String> {
     args
 }
 
+/// Whether a path can be looked up at all, whatever its own mode is.
+fn can_look_up(path: &Path) -> bool {
+    !std::fs::metadata(path).is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// The unit a line reports as failing only because its binary is somewhere this
+/// user can't look, such as `/root`. PID 1 can, so the unit may well be fine.
+///
+/// A binary that isn't executable gives the same message, but can be looked up.
+fn unit_with_hidden_binary(line: &str, can_look_up: impl Fn(&Path) -> bool) -> Option<&str> {
+    let (unit_name, rest) = line.trim().split_once(": Command ")?;
+    let binary = rest.strip_suffix(" is not executable: Permission denied")?;
+    (!can_look_up(Path::new(binary))).then_some(unit_name)
+}
+
 /// Count failures by type, for the checked units only.
 ///
 /// `verify` also reports on units it loads as dependencies of those. Counting
@@ -249,11 +269,13 @@ fn verify_args(units_to_check: &[String]) -> Vec<String> {
 ///
 /// It exits non-zero both for failing units and when it gives up early, for
 /// example without a writable temp dir. Only the latter names no checked unit:
-/// problems in dependencies and ordering cycles don't change the exit status.
+/// problems in dependencies and ordering cycles don't change the exit status,
+/// and the binaries of dependencies aren't checked at all.
 fn count_failures(
     success: bool,
     stderr: &str,
     checked_units: &[String],
+    can_look_up: impl Fn(&Path) -> bool,
 ) -> Result<VerifyStats, MonitordVerifyError> {
     // A problem in a template's file is reported with the template's name, and
     // counts once however many instances there are
@@ -262,14 +284,28 @@ fn count_failures(
         .flat_map(|unit_name| [Some(unit_name.clone()), template_name(unit_name)])
         .flatten()
         .collect();
+    let mut hidden_binaries = false;
+    let mut problems = String::new();
+    for line in stderr.lines() {
+        match unit_with_hidden_binary(line, &can_look_up) {
+            Some(unit_name) if checked.contains(unit_name) => {
+                tracing::debug!("verify can't check the binary of {unit_name}: {line}");
+                hidden_binaries = true;
+            }
+            _ => {
+                problems.push_str(line);
+                problems.push('\n');
+            }
+        }
+    }
     let mut stats = VerifyStats::default();
-    for unit_name in parse_verify_output(stderr).intersection(&checked) {
+    for unit_name in parse_verify_output(&problems).intersection(&checked) {
         stats.total += 1;
         if let Some(unit_type) = get_unit_type(unit_name) {
             *stats.by_type.entry(unit_type).or_insert(0) += 1;
         }
     }
-    if !success && stats.total == 0 {
+    if !success && stats.total == 0 && !hidden_binaries {
         return Err(MonitordVerifyError::Aborted(stderr.trim().to_string()));
     }
     Ok(stats)
@@ -305,7 +341,22 @@ async fn verify_units(units: Vec<String>) -> Result<VerifyStats, MonitordVerifyE
         return Ok(VerifyStats::default());
     };
     let stderr = String::from_utf8_lossy(&output.stderr);
-    count_failures(output.status.success(), &stderr, &checked_units)
+    count_failures(
+        output.status.success(),
+        &stderr,
+        &checked_units,
+        can_look_up,
+    )
+}
+
+/// Names of all units in the system over D-Bus
+async fn list_units(connection: &zbus::Connection) -> Result<Vec<String>, MonitordVerifyError> {
+    let manager_proxy = crate::dbus::zbus_systemd::ManagerProxy::builder(connection)
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await?;
+    let all_units = manager_proxy.list_units().await?;
+    Ok(all_units.into_iter().map(|unit| unit.0).collect())
 }
 
 /// Collect verification stats for all units in the system
@@ -314,68 +365,112 @@ pub async fn get_verify_stats(
     allowlist: &HashSet<String>,
     blocklist: &HashSet<String>,
 ) -> Result<VerifyStats, MonitordVerifyError> {
-    // Get list of all units from systemd
-    let manager_proxy = crate::dbus::zbus_systemd::ManagerProxy::builder(connection)
-        .cache_properties(zbus::proxy::CacheProperties::No)
-        .build()
-        .await?;
-    let all_units = manager_proxy.list_units().await?;
-
-    let all_units: Vec<String> = all_units.into_iter().map(|unit| unit.0).collect();
+    let all_units = list_units(connection).await?;
     log_enumerated_units(&all_units);
-    let units_to_check = filter_unit_names(all_units, allowlist, blocklist);
-    verify_units(units_to_check).await
+    verify_units(filter_unit_names(all_units, allowlist, blocklist)).await
+}
+
+/// Settings the result depends on, besides the units themselves.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+struct CacheConfig {
+    /// `verify` checks binaries as the user it runs as
+    uid: Option<u32>,
+    varlink: bool,
+    no_fallback: bool,
+    allowlist: BTreeSet<String>,
+    blocklist: BTreeSet<String>,
+}
+
+/// The transport is cached too, so `varlink_usage` stays the same on a hit.
+type CachedVerify = (VerifyStats, CollectorTransport);
+
+static MEMORY_CACHE: Memory<CacheConfig, CachedVerify> = Memory::new(None);
+
+const CACHE_FILE_NAME: &str = "verify_stats.json";
+
+fn current_uid() -> Option<u32> {
+    std::fs::metadata("/proc/self").ok().map(|meta| meta.uid())
 }
 
 /// Async wrapper that updates verify stats when passed a locked struct
-/// Collect verification stats, resolving the shared D-Bus connection only
-/// on a D-Bus code path: the varlink enumeration runs first and a bus-less
-/// host never connects at all.
+///
+/// Resolves the shared D-Bus connection only on a D-Bus code path: the varlink
+/// enumeration runs first and a bus-less host never connects at all.
 pub async fn update_verify_stats(
+    config: Arc<crate::config::Config>,
+    describe: Option<crate::varlink_system::SharedDescribe>,
     dbus: crate::DbusCell,
-    dbus_timeout: u64,
     locked_machine_stats: Arc<RwLock<MachineStats>>,
-    allowlist: HashSet<String>,
-    blocklist: HashSet<String>,
     metrics: Option<crate::varlink_units::SharedMetrics>,
-    no_fallback: bool,
 ) -> anyhow::Result<()> {
-    let verify_stats = if let Some(metrics) = metrics {
-        match crate::varlink_verify::list_unit_names(metrics).await {
-            Ok(all_units) => {
-                log_enumerated_units(&all_units);
-                locked_machine_stats.write().await.varlink_usage.verify =
-                    Some(crate::CollectorTransport::Varlink);
-                verify_units(filter_unit_names(all_units, &allowlist, &blocklist))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Error getting verify stats: {:?}", e))?
-            }
-            Err(err) => {
-                crate::varlink_fallback::report_varlink_failure(
-                    no_fallback,
-                    "verify",
-                    "D-Bus",
-                    err,
-                )?;
-                locked_machine_stats.write().await.varlink_usage.verify =
-                    Some(crate::CollectorTransport::Dbus);
-                let connection = crate::dbus_connection(&dbus, dbus_timeout).await?;
-                get_verify_stats(&connection, &allowlist, &blocklist)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Error getting verify stats: {:?}", e))?
-            }
-        }
-    } else {
-        locked_machine_stats.write().await.varlink_usage.verify =
-            Some(crate::CollectorTransport::Dbus);
-        let connection = crate::dbus_connection(&dbus, dbus_timeout).await?;
-        get_verify_stats(&connection, &allowlist, &blocklist)
-            .await
-            .map_err(|e| anyhow::anyhow!("Error getting verify stats: {:?}", e))?
-    };
+    let verify = &config.verify;
+    let dbus_timeout = config.monitord.dbus_timeout;
+    let no_fallback = config.varlink.no_fallback;
+    let cache = ReloadCache::open(
+        Location {
+            memory: &MEMORY_CACHE,
+            path: Path::new(&verify.cache_dir).join(CACHE_FILE_NAME),
+            max_age_secs: verify.cache_max_age_secs,
+        },
+        CacheConfig {
+            uid: current_uid(),
+            varlink: metrics.is_some(),
+            no_fallback,
+            allowlist: verify.allowlist.iter().cloned().collect(),
+            blocklist: verify.blocklist.iter().cloned().collect(),
+        },
+        Systemd {
+            describe,
+            dbus: &dbus,
+            dbus_timeout,
+        },
+    )
+    .await;
+    if let Some((stats, transport)) = cache.get().await {
+        tracing::debug!("Using cached verify stats");
+        let mut machine_stats = locked_machine_stats.write().await;
+        machine_stats.varlink_usage.verify = Some(transport);
+        machine_stats.verify_stats = Some(stats);
+        return Ok(());
+    }
 
-    let mut machine_stats = locked_machine_stats.write().await;
-    machine_stats.verify_stats = Some(verify_stats);
+    let mut over_varlink = None;
+    if let Some(metrics) = metrics {
+        match crate::varlink_verify::list_unit_names(metrics).await {
+            Ok(all_units) => over_varlink = Some(all_units),
+            Err(err) => crate::varlink_fallback::report_varlink_failure(
+                no_fallback,
+                "verify",
+                "D-Bus",
+                err,
+            )?,
+        }
+    }
+    let transport = match over_varlink {
+        Some(_) => CollectorTransport::Varlink,
+        None => CollectorTransport::Dbus,
+    };
+    locked_machine_stats.write().await.varlink_usage.verify = Some(transport);
+    let verify_error =
+        |err: MonitordVerifyError| anyhow::anyhow!("Error getting verify stats: {err:?}");
+    let all_units = match over_varlink {
+        Some(all_units) => all_units,
+        None => {
+            let connection = crate::dbus_connection(&dbus, dbus_timeout).await?;
+            list_units(&connection).await.map_err(verify_error)?
+        }
+    };
+    log_enumerated_units(&all_units);
+    let stats = verify_units(filter_unit_names(
+        all_units,
+        &verify.allowlist,
+        &verify.blocklist,
+    ))
+    .await
+    .map_err(verify_error)?;
+
+    locked_machine_stats.write().await.verify_stats = Some(stats.clone());
+    cache.put((stats, transport)).await;
     Ok(())
 }
 
@@ -483,7 +578,8 @@ sysinit.target: Job a.service/stop deleted to break ordering cycle starting with
         const NO_TEMP_DIR: &str = "Failed to setup working directory: Read-only file system\n";
         // Neither of these is about a checked unit
         for stderr in ["", CYCLE, DEPENDENCY] {
-            let stats = count_failures(true, stderr, &checked).expect("units were checked");
+            let stats =
+                count_failures(true, stderr, &checked, |_| true).expect("units were checked");
             assert_eq!(stats, VerifyStats::default(), "{stderr}");
         }
         // ...so they don't explain a non-zero exit either
@@ -495,7 +591,7 @@ sysinit.target: Job a.service/stop deleted to break ordering cycle starting with
             &format!("{DEPENDENCY}{NO_TEMP_DIR}"),
             "",
         ] {
-            assert!(count_failures(false, stderr, &checked).is_err(), "{stderr}");
+            assert!(count_failures(false, stderr, &checked, |_| true).is_err(), "{stderr}");
         }
         for stderr in [
             "a.service: Command /nope is not executable: No such file or directory\n",
@@ -503,9 +599,58 @@ sysinit.target: Job a.service/stop deleted to break ordering cycle starting with
             "a.service: Unable to break cycle starting with a.service/start\n\
              a.service: Failed to create a.service/start: Transaction order is cyclic.\n",
         ] {
-            let stats = count_failures(false, stderr, &checked).expect("not an early exit");
+            let stats =
+                count_failures(false, stderr, &checked, |_| true).expect("not an early exit");
             assert_eq!(stats.total, 1, "{stderr}");
         }
+    }
+
+    #[test]
+    fn test_count_failures_skips_hidden_binaries() {
+        let checked = ["a.service", "b.service"].map(String::from);
+        let hidden = |path: &Path| !path.starts_with("/root");
+        const HIDDEN: &str =
+            "a.service: Command /root/bin/a is not executable: Permission denied\n";
+
+        // The only problem: neither a failure nor an early exit
+        let stats = count_failures(false, HIDDEN, &checked, hidden).expect("units were checked");
+        assert_eq!(stats, VerifyStats::default());
+        // As root, or if the binary itself has no execute bit
+        let stats = count_failures(false, HIDDEN, &checked, |_| true).expect("a failing unit");
+        assert_eq!(stats.total, 1);
+        // verify doesn't check a dependency's binary, so this explains no exit
+        let dependency = HIDDEN.replace("a.service", "dep.service");
+        assert!(count_failures(false, &dependency, &checked, hidden).is_err());
+        // Other problems still count, for the same unit and for others
+        for other in [
+            "/etc/systemd/system/a.service:2: Unknown key 'Bogus' in section [Service], ignoring.\n",
+            "b.service: Command /usr/bin/b is not executable: Permission denied\n",
+            "b.service: Command /root/bin/b is not executable: No such file or directory\n",
+        ] {
+            let stats = count_failures(false, &format!("{HIDDEN}{other}"), &checked, hidden)
+                .expect("a failing unit");
+            assert_eq!(stats.total, 1, "{other}");
+        }
+    }
+
+    #[test]
+    fn test_can_look_up() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let binary = dir.path().join("binary");
+        std::fs::write(&binary, "").expect("write binary");
+        let set_mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod")
+        };
+        set_mode(&binary, 0o644);
+        assert!(can_look_up(&binary), "not executable, but visible");
+        assert!(can_look_up(&dir.path().join("missing")));
+
+        set_mode(dir.path(), 0o000);
+        let visible = can_look_up(&binary);
+        set_mode(dir.path(), 0o700);
+        // Root can look anywhere
+        assert_eq!(visible, current_uid() == Some(0));
     }
 
     #[test]
@@ -523,7 +668,7 @@ Unit masked.service is masked.
             "ok.timer",
         ]
         .map(String::from);
-        let stats = count_failures(false, stderr, &checked).expect("units were checked");
+        let stats = count_failures(false, stderr, &checked, |_| true).expect("units were checked");
         assert_eq!(stats.total, 2);
         assert_eq!(stats.by_type, HashMap::from([("service".to_string(), 2)]));
     }

@@ -33,6 +33,7 @@ num_slowest_units = 5
 
 [verify]
 enabled = false
+cache_max_age_secs = 600
 
 [verify.allowlist]
 # example.service
@@ -104,6 +105,7 @@ class BuildCiConfigsTest(unittest.TestCase):
         # fixture units so analyze does not run over every unit twice.
         verify = section_body(self.dbus_conf, "[verify]")
         self.assertIn("enabled = true", verify)
+        self.assertIn("cache_max_age_secs = 0", verify)
         allowlist = section_body(self.dbus_conf, "[verify.allowlist]")
         self.assertIn("dbus-broker.service", allowlist)
         self.assertIn("kmod-static-nodes.service", allowlist)
