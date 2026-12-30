@@ -28,9 +28,11 @@ pub struct TimerStats {
     pub last_trigger_usec: u64,
     /// Monotonic timestamp (usec since boot) when this timer last triggered its service unit
     pub last_trigger_usec_monotonic: u64,
-    /// Monotonic timestamp (usec since boot) when this timer will next elapse
+    /// Monotonic timestamp (usec since boot) when this timer will next elapse; 0 if it only has
+    /// calendar triggers, u64::MAX if no next run is scheduled (stopped, elapsed, or its service is running)
     pub next_elapse_usec_monotonic: u64,
-    /// Realtime timestamp (usec since epoch) when this timer will next elapse
+    /// Realtime timestamp (usec since epoch) when this timer will next elapse; 0 if it only has
+    /// monotonic triggers, u64::MAX if no next run is scheduled (stopped, elapsed, or its service is running)
     pub next_elapse_usec_realtime: u64,
     /// Whether Persistent= is set; when true, missed timer runs (e.g. during downtime) are triggered on next boot
     pub persistent: bool,

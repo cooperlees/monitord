@@ -116,11 +116,15 @@ pub struct UnitRuntime {
 }
 
 /// Timer-specific runtime state.
+///
+/// Both next elapse fields are absent if no next run is scheduled: the timer is
+/// stopped, has elapsed, or its service is still running.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimerRuntime {
     /// Next elapse on CLOCK_REALTIME; 0 for a purely monotonic timer.
     #[serde(rename = "NextElapseUSecRealtime")]
     pub next_elapse_usec_realtime: Option<u64>,
+    /// Next elapse on CLOCK_MONOTONIC; 0 for a purely calendar timer.
     #[serde(rename = "NextElapseUSecMonotonic")]
     pub next_elapse_usec_monotonic: Option<u64>,
     /// When the timer last fired; absent if it never has.
