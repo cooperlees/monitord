@@ -58,7 +58,12 @@ pub fn shared_describe(endpoint: crate::varlink::endpoint::VarlinkEndpoint) -> S
         .shared()
 }
 
-async fn describe(shared: SharedDescribe) -> anyhow::Result<ManagerRuntime> {
+/// Await the shared `Describe`, turning its shared error back into an owned one.
+///
+/// Has its own span, as `varlink_describe` is only below the collector that
+/// drives the call.
+#[tracing::instrument(level = "debug", name = "varlink_describe_wait", skip_all)]
+pub(crate) async fn describe(shared: SharedDescribe) -> anyhow::Result<ManagerRuntime> {
     shared
         .await
         .map_err(|err| anyhow::anyhow!("{:#}", err))

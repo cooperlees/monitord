@@ -996,6 +996,9 @@ pub async fn apply_unit_details(
         select_oneshot_candidates(&machine_stats.units, &config.units)
     };
     let timers = select_timers(&discovery.timer_names, &config.timers);
+    let span = tracing::Span::current();
+    span.record("oneshot_candidates", candidates.len());
+    span.record("timers", timers.len());
     if candidates.is_empty() && discovery.service_names.is_empty() && timers.is_empty() {
         return Ok(());
     }
@@ -1180,11 +1183,8 @@ pub async fn apply_unit_details(
         timers_from_cache,
         fetch_elapsed_ms
     );
-    let span = tracing::Span::current();
     span.record("services_from_cache", services_from_cache);
-    span.record("oneshot_candidates", oneshot_types.len());
     span.record("oneshots_from_cache", oneshots_from_cache);
-    span.record("timers", timer_stats.len());
     span.record("timers_from_cache", timers_from_cache);
     span.record("fetches", lookup.fetches());
     let mut machine_stats = locked_machine_stats.write().await;

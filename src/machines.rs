@@ -390,6 +390,7 @@ pub async fn update_machines_stats(
         let connector =
             machine_varlink_connector(&config, &cached_connections, &machine, leader_pid).await;
 
+        // Entered only by the tasks below, so spawn them all with `spawn_in`
         let machine_span = tracing::debug_span!("machine", %machine);
         let mut join_set = tokio::task::JoinSet::new();
 

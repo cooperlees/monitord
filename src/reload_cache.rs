@@ -173,7 +173,7 @@ async fn write<T: Serialize>(path: &Path, entry: &T) {
 /// get it is not an error.
 async fn units_load(systemd: Systemd<'_>) -> UnitsLoad {
     if let Some(describe) = systemd.describe {
-        match describe.await {
+        match crate::varlink_system::describe(describe).await {
             Ok(runtime) => return UnitsLoad::from_runtime(&runtime),
             Err(err) => debug!("No UnitsLoadTimestamp over varlink: {err:#}"),
         }
