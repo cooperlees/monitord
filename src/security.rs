@@ -294,9 +294,10 @@ pub async fn update_security_stats(
 
     debug!("Collecting security scores with systemd-analyze");
     let config_clone = Arc::clone(&config);
-    let stats = tokio::task::spawn_blocking(move || collect_security_stats(&config_clone.security))
-        .await
-        .map_err(|err| MonitordSecurityError::CommandError(err.to_string()))??;
+    let stats =
+        crate::analyze::spawn_blocking(move || collect_security_stats(&config_clone.security))
+            .await
+            .map_err(|err| MonitordSecurityError::CommandError(err.to_string()))??;
 
     locked_machine_stats.write().await.security_stats = Some(stats.clone());
     // A service that went away before its checks were read has none. Collect again

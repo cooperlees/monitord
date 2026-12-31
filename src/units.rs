@@ -495,13 +495,23 @@ async fn get_time_in_state(
     }
 }
 
+fn unit_state(unit: &ListedUnit) -> (SystemdUnitActiveState, SystemdUnitLoadState) {
+    (
+        SystemdUnitActiveState::from_str(&unit.active_state)
+            .unwrap_or(SystemdUnitActiveState::unknown),
+        SystemdUnitLoadState::from_str(&unit.load_state.replace('-', "_"))
+            .unwrap_or(SystemdUnitLoadState::unknown),
+    )
+}
+
 /// Parse state of a unit into a `UnitStates` entry for the caller to merge.
 ///
 /// Returns `(did_dbus_fetch, entry)`: `did_dbus_fetch` is true when an actual
 /// time-in-state D-Bus fetch was performed, so callers can keep
 /// `state_dbus_fetches` honest. Allowlist/blocklist short-circuits return
 /// `(false, None)` — the unit is simply not tracked in `unit_states`.
-#[tracing::instrument(level = "debug", skip(config, connection))]
+///
+/// Has no span of its own: only the fetches it makes are worth one.
 pub async fn parse_state(
     unit: &ListedUnit,
     config: &crate::config::UnitsConfig,
@@ -514,16 +524,9 @@ pub async fn parse_state(
     ) {
         return Ok((false, None));
     }
-    let active_state = SystemdUnitActiveState::from_str(&unit.active_state)
-        .unwrap_or(SystemdUnitActiveState::unknown);
-    let load_state = SystemdUnitLoadState::from_str(&unit.load_state.replace('-', "_"))
-        .unwrap_or(SystemdUnitLoadState::unknown);
+    let (active_state, load_state) = unit_state(unit);
     let mut is_oneshot_service = false;
-    if config.ignore_inactive_oneshot_services
-        && unit.name.ends_with(SYSTEMD_SERVICE_SUFFIX)
-        && matches!(active_state, SystemdUnitActiveState::inactive)
-        && matches!(load_state, SystemdUnitLoadState::loaded)
-    {
+    if needs_oneshot_check(unit, active_state, load_state, config) {
         if let Some(conn) = connection {
             match is_oneshot_service_unit(conn, unit).await {
                 Ok(is_oneshot) => is_oneshot_service = is_oneshot,
@@ -762,6 +765,42 @@ fn wants_timer_stats(unit: &ListedUnit, config: &crate::config::TimersConfig) ->
         && name_is_wanted(&unit.name, &config.allowlist, &config.blocklist)
 }
 
+/// Whether `parse_state` has to ask if this is a oneshot service, which is
+/// healthy while inactive.
+fn needs_oneshot_check(
+    unit: &ListedUnit,
+    active_state: SystemdUnitActiveState,
+    load_state: SystemdUnitLoadState,
+    config: &crate::config::UnitsConfig,
+) -> bool {
+    config.ignore_inactive_oneshot_services
+        && unit.name.ends_with(SYSTEMD_SERVICE_SUFFIX)
+        && matches!(active_state, SystemdUnitActiveState::inactive)
+        && matches!(load_state, SystemdUnitLoadState::loaded)
+}
+
+/// Whether collecting this unit takes more than its `ListUnits` entry.
+///
+/// Only decides if the unit gets a `unit_collect` span, so it has to match what
+/// the per-unit task in `parse_unit_state` fetches.
+fn needs_dbus_fetch(unit: &ListedUnit, config: &crate::config::Config) -> bool {
+    let units = &config.units;
+    let state_needs_fetch = || {
+        let (active_state, load_state) = unit_state(unit);
+        units.state_stats
+            && name_is_wanted(
+                &unit.name,
+                &units.state_stats_allowlist,
+                &units.state_stats_blocklist,
+            )
+            && (units.state_stats_time_in_state
+                || needs_oneshot_check(unit, active_state, load_state, units))
+    };
+    name_is_listed(&unit.name, &config.services)
+        || wants_timer_stats(unit, &config.timers)
+        || state_needs_fetch()
+}
+
 /// Pull all units from dbus and count how system is setup and behaving
 #[tracing::instrument(level = "debug", skip(config, connection))]
 pub async fn parse_unit_state(
@@ -859,8 +898,13 @@ pub async fn parse_unit_state(
                 .await
                 .expect("semaphore closed unexpectedly");
             let unit_collect_start = Instant::now();
-            let span =
-                tracing::debug_span!(parent: &parent_span, "unit_collect", unit = %unit.name);
+            // Without `state_stats` few units need a fetch, and a span for each of the
+            // hundreds a host has would bury the ones that do.
+            let span = if needs_dbus_fetch(&unit, &config) {
+                tracing::debug_span!(parent: &parent_span, "unit_collect", unit = %unit.name)
+            } else {
+                tracing::Span::none()
+            };
             let mut outcome = async {
                 let mut outcome = PerUnitOutcome {
                     unit_name: unit.name.clone(),
@@ -1130,6 +1174,36 @@ mod tests {
         config.blocklist.clear();
         config.enabled = false;
         assert!(!wants_timer_stats(&timer, &config));
+    }
+
+    #[test]
+    fn test_needs_dbus_fetch() {
+        let mut config = crate::config::Config::default();
+        config.timers.enabled = false;
+        config.units.state_stats = true;
+        config.units.state_stats_time_in_state = false;
+        config.units.ignore_inactive_oneshot_services = true;
+        let mut service = get_unit_file();
+        service.name = "foo.service".to_string();
+        let timer = get_unit_file();
+
+        assert!(needs_dbus_fetch(&service, &config), "may be a oneshot");
+        assert!(!needs_dbus_fetch(&timer, &config));
+        service.active_state = "active".to_string();
+        assert!(!needs_dbus_fetch(&service, &config));
+
+        config.units.state_stats_time_in_state = true;
+        assert!(needs_dbus_fetch(&service, &config));
+        config.units.state_stats_blocklist = HashSet::from([service.name.clone()]);
+        assert!(!needs_dbus_fetch(&service, &config));
+        config.units.state_stats_blocklist.clear();
+        config.units.state_stats = false;
+        assert!(!needs_dbus_fetch(&service, &config));
+
+        config.services = HashSet::from([service.name.clone()]);
+        assert!(needs_dbus_fetch(&service, &config));
+        config.timers.enabled = true;
+        assert!(needs_dbus_fetch(&timer, &config));
     }
 
     #[test]
