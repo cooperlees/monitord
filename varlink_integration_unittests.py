@@ -109,6 +109,7 @@ class BuildCiConfigsTest(unittest.TestCase):
         allowlist = section_body(self.dbus_conf, "[verify.allowlist]")
         self.assertIn("dbus-broker.service", allowlist)
         self.assertIn("kmod-static-nodes.service", allowlist)
+        self.assertIn(vit.VERIFY_FIXTURE_SLICE, allowlist)
 
     def test_verify_allowlist_drops_stock_body(self) -> None:
         # The fixture allowlist replaces the stock body: neither the commented

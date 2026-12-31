@@ -108,9 +108,13 @@ SERVICE_RENAMES: dict[str, str] = {"sshd.service": "dbus-broker.service"}
 CGROUP_FIXTURE_SERVICE = "monitord-cgroup-test.service"
 # The INI parser lowercases names, so this proves they still match (#253).
 MIXED_CASE_FIXTURE_SERVICE = "MonitordMixedCase.service"
-# Both have an unknown key for verify to report. systemd-analyze splits names at
+# Both have unknown keys for verify to report. systemd-analyze splits names at
 # a colon, so verify has to leave the second one out.
 VERIFY_FIXTURE_SERVICES = ("monitord-verify-ci.service", "monitord-verify:ci.service")
+# A slice as well, so failing_units covers more than one failing unit type.
+VERIFY_FIXTURE_SLICE = "monitord-verify-ci.slice"
+# Each bad service has two unknown keys, so its problem count is more than one.
+VERIFY_FIXTURE_SERVICE_PROBLEMS = 2
 # Runs a binary that only root can look up, which is not a failure (#257)
 VERIFY_HIDDEN_SERVICE = "monitord-verify-hidden.service"
 VERIFY_HIDDEN_DIR = "/root/monitord-verify-ci"
@@ -425,6 +429,7 @@ def build_ci_configs(conf_text: str) -> tuple[str, str]:
                 dbus_lines.append("dbus-broker.service")
                 dbus_lines.append("kmod-static-nodes.service")
                 dbus_lines.extend(VERIFY_FIXTURE_SERVICES)
+                dbus_lines.append(VERIFY_FIXTURE_SLICE)
                 dbus_lines.append(VERIFY_HIDDEN_SERVICE)
                 continue
         elif section == "[verify.allowlist]":
@@ -694,8 +699,14 @@ def install_verify_fixtures(container: str) -> None:
         write_container_file(
             container,
             f"/run/systemd/system/{service}",
-            "[Service]\nExecStart=/usr/bin/sleep infinity\nMonitordBogusKey=1\n",
+            "[Service]\nExecStart=/usr/bin/sleep infinity\n"
+            "MonitordBogusKey=1\nMonitordBogusKey2=2\n",
         )
+    write_container_file(
+        container,
+        f"/run/systemd/system/{VERIFY_FIXTURE_SLICE}",
+        "[Unit]\nMonitordBogusSliceKey=1\n",
+    )
     docker_exec(container, "install", "-d", "-m", "0700", VERIFY_HIDDEN_DIR)
     # Unlinks first, as a reused container still runs the old copy
     docker_exec(
@@ -707,7 +718,14 @@ def install_verify_fixtures(container: str) -> None:
         f"[Service]\nExecStart={VERIFY_HIDDEN_DIR}/sleep infinity\n",
     )
     docker_exec(container, "systemctl", "daemon-reload")
-    docker_exec(container, "systemctl", "start", *VERIFY_FIXTURE_SERVICES, VERIFY_HIDDEN_SERVICE)
+    docker_exec(
+        container,
+        "systemctl",
+        "start",
+        *VERIFY_FIXTURE_SERVICES,
+        VERIFY_FIXTURE_SLICE,
+        VERIFY_HIDDEN_SERVICE,
+    )
 
 
 def install_running_timer(container: str) -> None:
@@ -774,14 +792,27 @@ def assert_masked_timer(outputs: dict[str, tuple[Stats, str]]) -> None:
 
 
 def assert_verify_failures(container: str, outputs: dict[str, Stats]) -> None:
-    step("Asserting verify counts failures, and fails when it checks nothing")
-    # The name with a colon is skipped, so only the other fixture counts.
+    step("Asserting verify names failing units, and fails when it checks nothing")
+    # The name with a colon is skipped, so only the other fixtures count.
     for path_name, stats in outputs.items():
         failing = {k: v for k, v in stats.items() if k.startswith("monitord.verify.failing.")}
-        expected = {"monitord.verify.failing.service": 1, "monitord.verify.failing.total": 1}
+        expected = {
+            "monitord.verify.failing.service": 1,
+            "monitord.verify.failing.slice": 1,
+            "monitord.verify.failing.total": 2,
+        }
         if failing != expected:
             raise SystemExit(f"FAIL: {path_name}: verify reported {failing}")
-        print(f"PASS: {path_name}: verify counted the broken fixture only")
+        failing_units = {
+            k: v for k, v in stats.items() if k.startswith("monitord.verify.failing_units.")
+        }
+        expected_units = {
+            f"monitord.verify.failing_units.{VERIFY_FIXTURE_SERVICES[0]}": VERIFY_FIXTURE_SERVICE_PROBLEMS,
+            f"monitord.verify.failing_units.{VERIFY_FIXTURE_SLICE}": 1,
+        }
+        if failing_units != expected_units:
+            raise SystemExit(f"FAIL: {path_name}: verify failing units {failing_units}")
+        print(f"PASS: {path_name}: verify named each failing fixture and its problems")
 
     # As an unprivileged user and over every unit: a single name with a colon
     # used to make systemd-analyze exit before checking anything.
@@ -792,7 +823,13 @@ def assert_verify_failures(container: str, outputs: dict[str, Stats]) -> None:
     monitord = f"{CONTAINER_TARGET_DIR}/release/monitord"
     success_key = "collector_timings.verify.success"
     stats = json.loads(docker("exec", "--user", "nobody", container, monitord, "-c", path))
-    if stats.get(success_key) != 1 or not stats.get("verify.failing.service"):
+    fixture_problems = {
+        f"verify.failing_units.{VERIFY_FIXTURE_SERVICES[0]}": VERIFY_FIXTURE_SERVICE_PROBLEMS,
+        f"verify.failing_units.{VERIFY_FIXTURE_SLICE}": 1,
+    }
+    if stats.get(success_key) != 1 or any(
+        stats.get(key) != want for key, want in fixture_problems.items()
+    ):
         raise SystemExit(f"FAIL: unprivileged verify over all units: {stats}")
     print(f"PASS: unprivileged: {stats['verify.failing.total']} failing units")
 
@@ -803,7 +840,11 @@ def assert_verify_failures(container: str, outputs: dict[str, Stats]) -> None:
         container, hidden_path, f"{conf}[verify.allowlist]\n{VERIFY_HIDDEN_SERVICE}\n"
     )
     stats = json.loads(docker("exec", "--user", "nobody", container, monitord, "-c", hidden_path))
-    if stats.get(success_key) != 1 or stats.get("verify.failing.total") != 0:
+    if (
+        stats.get(success_key) != 1
+        or stats.get("verify.failing.total") != 0
+        or any(key.startswith("verify.failing_units.") for key in stats)
+    ):
         raise SystemExit(f"FAIL: unit with a hidden binary: {stats}")
     print("PASS: unprivileged: a binary only root can look up is not a failure")
 
@@ -815,7 +856,11 @@ def assert_verify_failures(container: str, outputs: dict[str, Stats]) -> None:
             "-p", "ProtectSystem=strict", monitord, "-c", path,
         )
     )
-    if stats.get(success_key) != 0 or "verify.failing.total" in stats:
+    if (
+        stats.get(success_key) != 0
+        or "verify.failing.total" in stats
+        or any(key.startswith("verify.failing_units.") for key in stats)
+    ):
         raise SystemExit(f"FAIL: verify that checked nothing did not fail: {stats}")
     print("PASS: verify that checked nothing is a failed collector")
 
@@ -995,7 +1040,11 @@ def assert_reload_caches(container: str) -> None:
         for marker in markers:
             if (marker in log) != collects:
                 raise SystemExit(f"FAIL: {description}: expected {marker!r} in log={collects}")
-        found = {k: v for k, v in stats.items() if ".verify.failing." in k or k.endswith("varlink_usage.verify")}
+        found = {
+            k: v
+            for k, v in stats.items()
+            if ".verify.failing" in k or k.endswith("varlink_usage.verify")
+        }
         verify_keys = verify_keys or found
         if len(found) < 3 or found != verify_keys:
             raise SystemExit(f"FAIL: {description}: verify stats {found}, first run {verify_keys}")

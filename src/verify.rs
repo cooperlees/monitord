@@ -33,6 +33,13 @@ pub enum MonitordVerifyError {
 pub struct VerifyStats {
     /// Total count of units with verification failures
     pub total: u64,
+    /// Failing units, and how many problems systemd-analyze reported for each.
+    ///
+    /// A problem in a template's file is keyed under the template's name, not
+    /// one of its instances. This field must not get `#[serde(default)]`: a
+    /// cache written before it existed has to fail to deserialize and be
+    /// collected again, not read as a host with no failing units.
+    pub failing_units: HashMap<String, u64>,
     /// Count of failing units per type (e.g., "service", "slice", "timer")
     /// Only includes types that have at least one failure
     #[serde(flatten)]
@@ -81,13 +88,18 @@ fn is_ordering_cycle(line: &str) -> bool {
         || line.contains("Unable to break cycle")
 }
 
-/// Parse systemd-analyze verify output to extract failing unit names
+/// Parse systemd-analyze verify output to extract failing unit names and how
+/// many distinct problems were reported for each
 /// Output format examples:
 /// - "Unit foo.service not found."
 /// - "/path/to/foo.service:5: Unknown key..."
 /// - "foo.service: Command ... failed..."
-fn parse_verify_output(stderr: &str) -> HashSet<String> {
-    let mut failing_units = HashSet::new();
+fn parse_verify_output(stderr: &str) -> HashMap<String, u64> {
+    let mut failing_units: HashMap<String, u64> = HashMap::new();
+    // systemd-analyze prints a problem in a template's file once for every
+    // checked instance. It is still one problem, reported under the template's
+    // name, so count each distinct line once.
+    let mut seen = HashSet::new();
 
     for line in stderr.lines() {
         let trimmed = line.trim();
@@ -104,6 +116,10 @@ fn parse_verify_output(stderr: &str) -> HashSet<String> {
             continue;
         }
 
+        if !seen.insert(trimmed) {
+            continue;
+        }
+
         let mut found_in_line = false;
 
         // Format 1: "/path/file.service:line: message" - extract just the filename,
@@ -114,7 +130,7 @@ fn parse_verify_output(stderr: &str) -> HashSet<String> {
             let drop_in_of = || Some(file_name(path.parent()?)?.strip_suffix(".d")?.to_string());
             if let Some(unit_name) = drop_in_of().or_else(|| file_name(path)) {
                 if get_unit_type(&unit_name).is_some() {
-                    failing_units.insert(unit_name);
+                    *failing_units.entry(unit_name).or_insert(0) += 1;
                     found_in_line = true;
                 }
             }
@@ -130,7 +146,7 @@ fn parse_verify_output(stderr: &str) -> HashSet<String> {
                     && !cleaned.contains('(') // Skip things like "foo(8)"
                     && get_unit_type(cleaned).is_some()
                 {
-                    failing_units.insert(cleaned.to_string());
+                    *failing_units.entry(cleaned.to_string()).or_insert(0) += 1;
                     break; // Only take first unit name per line
                 }
             }
@@ -299,11 +315,15 @@ fn count_failures(
         }
     }
     let mut stats = VerifyStats::default();
-    for unit_name in parse_verify_output(&problems).intersection(&checked) {
+    for (unit_name, problem_count) in parse_verify_output(&problems) {
+        if !checked.contains(&unit_name) {
+            continue;
+        }
         stats.total += 1;
-        if let Some(unit_type) = get_unit_type(unit_name) {
+        if let Some(unit_type) = get_unit_type(&unit_name) {
             *stats.by_type.entry(unit_type).or_insert(0) += 1;
         }
+        stats.failing_units.insert(unit_name, problem_count);
     }
     if !success && stats.total == 0 && !hidden_binaries {
         return Err(MonitordVerifyError::Aborted(stderr.trim().to_string()));
@@ -671,13 +691,112 @@ Unit masked.service is masked.
         let stats = count_failures(false, stderr, &checked, |_| true).expect("units were checked");
         assert_eq!(stats.total, 2);
         assert_eq!(stats.by_type, HashMap::from([("service".to_string(), 2)]));
+        assert_eq!(
+            stats.failing_units,
+            HashMap::from([
+                ("a.service".to_string(), 1),
+                ("getty@.service".to_string(), 1),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_count_failures_counts_problems_per_unit() {
+        let stderr = "\
+/etc/systemd/system/a.service:5: Unknown key 'Bogus' in section [Service], ignoring.
+/etc/systemd/system/a.service.d/override.conf:2: Unknown key 'AlsoBogus' in section [Service], ignoring.
+a.service: Command /usr/bin/a is not executable: No such file or directory
+/usr/lib/systemd/system/getty@.service:3: Unknown key 'Bogus' in section [Service], ignoring.
+/usr/lib/systemd/system/getty@.service:3: Unknown key 'Bogus' in section [Service], ignoring.
+/usr/lib/systemd/system/getty@.service:4: Unknown key 'AlsoBogus' in section [Service], ignoring.
+/usr/lib/systemd/system/getty@.service:4: Unknown key 'AlsoBogus' in section [Service], ignoring.
+b.slice: Invalid setting
+/etc/systemd/system/c.socket:1: Unknown key 'Bogus'
+blocked.service: Unknown key 'Bogus'
+";
+        let checked = [
+            "a.service",
+            "getty@tty1.service",
+            "getty@tty2.service",
+            "b.slice",
+            "c.socket",
+        ]
+        .map(String::from);
+        let stats = count_failures(false, stderr, &checked, |_| true).expect("units were checked");
+        // A unit with several problems is still one failing unit.
+        assert_eq!(stats.total, 4);
+        assert_eq!(
+            stats.by_type,
+            HashMap::from([
+                ("service".to_string(), 2),
+                ("slice".to_string(), 1),
+                ("socket".to_string(), 1),
+            ])
+        );
+        assert_eq!(
+            stats.failing_units,
+            HashMap::from([
+                ("a.service".to_string(), 3),
+                ("getty@.service".to_string(), 2),
+                ("b.slice".to_string(), 1),
+                ("c.socket".to_string(), 1),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_count_failures_without_failures() {
+        let checked = ["a.service".to_string()];
+        let stats = count_failures(true, "", &checked, |_| true).expect("units were checked");
+        assert_eq!(stats, VerifyStats::default());
+        assert!(stats.failing_units.is_empty());
     }
 
     #[test]
     fn test_verify_stats_default() {
         let stats = VerifyStats::default();
         assert_eq!(stats.total, 0);
+        assert_eq!(stats.failing_units.len(), 0);
         assert_eq!(stats.by_type.len(), 0);
+    }
+
+    #[test]
+    fn test_verify_stats_json_and_old_cache() {
+        let stats = VerifyStats {
+            total: 2,
+            failing_units: HashMap::from([
+                ("foo.service".to_string(), 2),
+                ("bar.slice".to_string(), 1),
+            ]),
+            by_type: HashMap::from([("service".to_string(), 1), ("slice".to_string(), 1)]),
+        };
+        let json = serde_json::to_value(&stats).expect("serialize verify stats");
+        assert_eq!(json["total"], serde_json::Value::from(2u64));
+        assert_eq!(
+            json["failing_units"]["foo.service"],
+            serde_json::Value::from(2u64)
+        );
+        assert_eq!(
+            json["failing_units"]["bar.slice"],
+            serde_json::Value::from(1u64)
+        );
+        assert_eq!(json["service"], serde_json::Value::from(1u64));
+        assert_eq!(json["slice"], serde_json::Value::from(1u64));
+        assert_eq!(
+            serde_json::from_value::<VerifyStats>(json).expect("deserialize verify stats"),
+            stats
+        );
+
+        // A cache file written before failing_units existed must fail to
+        // deserialize, so the cache ignores it and collects again, rather than
+        // reading it as a host with no failing units.
+        let old = r#"{"total":2,"service":1,"slice":1}"#;
+        assert!(serde_json::from_str::<VerifyStats>(old).is_err());
+
+        // A current result with no failures still records an empty map.
+        let empty = serde_json::to_value(VerifyStats::default()).expect("serialize empty");
+        assert_eq!(empty["failing_units"], serde_json::json!({}));
+        assert_eq!(empty["total"], serde_json::Value::from(0u64));
     }
 
     #[test]
@@ -689,17 +808,10 @@ Unit baz.timer not found.
 test-with-error.target: Some error message here
 "#;
         let failing = parse_verify_output(stderr);
-        // Debug output
-        let mut sorted: Vec<_> = failing.iter().collect();
-        sorted.sort();
-        for unit in &sorted {
-            eprintln!("Found unit: {}", unit);
-        }
-
-        assert!(failing.contains("foo.service"));
-        assert!(failing.contains("bar.slice"));
-        assert!(failing.contains("baz.timer"));
-        assert!(failing.contains("test-with-error.target"));
+        assert_eq!(failing.get("foo.service"), Some(&1));
+        assert_eq!(failing.get("bar.slice"), Some(&1));
+        assert_eq!(failing.get("baz.timer"), Some(&1));
+        assert_eq!(failing.get("test-with-error.target"), Some(&1));
         assert_eq!(failing.len(), 4);
     }
 }
