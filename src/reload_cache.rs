@@ -97,8 +97,16 @@ where
         }
     }
 
+    /// Records `cache_hit` on the calling collector's span, unless the cache is
+    /// off.
     pub async fn get(&self) -> Option<S> {
         let key = self.key.as_ref()?;
+        let stats = self.lookup(key).await;
+        tracing::Span::current().record("cache_hit", stats.is_some());
+        stats
+    }
+
+    async fn lookup(&self, key: &Key<C>) -> Option<S> {
         let is_current =
             |entry: &Entry<C, S>| entry.is_current(key, now_secs(), self.location.max_age_secs);
         let in_memory = self.lock().clone().filter(is_current);
@@ -199,6 +207,7 @@ async fn units_load(systemd: Systemd<'_>) -> UnitsLoad {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tracing::Instrument;
 
     fn key(boot_id: &str, units_load: UnitsLoad, config: &str) -> Key<String> {
         Key {
@@ -263,5 +272,22 @@ mod tests {
         assert_eq!(open(&SECOND, 60).get().await, Some(42), "now in memory");
         assert_eq!(open(&BROKEN, 60).get().await, None);
         assert_eq!(open(&FIRST, 0).get().await, None, "the cache is off");
+
+        let (spans, _guard) = crate::test_spans::capture();
+        for (name, memory, max_age_secs) in [
+            ("hit", &FIRST, 60),
+            ("miss", &BROKEN, 60),
+            ("off", &FIRST, 0),
+        ] {
+            let span = tracing::debug_span!("collector", name, cache_hit = tracing::field::Empty);
+            open(memory, max_age_secs).get().instrument(span).await;
+        }
+        let cache_hit = |name| {
+            let fields = spans.find("collector", "name", name);
+            fields.get("cache_hit").cloned()
+        };
+        assert_eq!(cache_hit("hit").as_deref(), Some("true"));
+        assert_eq!(cache_hit("miss").as_deref(), Some("false"));
+        assert_eq!(cache_hit("off"), None);
     }
 }

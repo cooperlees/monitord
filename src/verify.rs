@@ -316,7 +316,7 @@ fn count_failures(
 /// Shared by the D-Bus and varlink enumeration paths: only the source of the
 /// unit list differs. All units are checked in one invocation for performance.
 async fn verify_units(units: Vec<String>) -> Result<VerifyStats, MonitordVerifyError> {
-    let checked = tokio::task::spawn_blocking(move || {
+    let checked = crate::analyze::spawn_blocking(move || {
         let unit_files = find_unit_files(UNIT_DIRS);
         let wanted = units.len();
         let units_to_check: Vec<String> = units

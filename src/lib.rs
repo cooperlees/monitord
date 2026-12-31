@@ -51,6 +51,8 @@ pub mod report_collector;
 pub mod security;
 pub mod self_stats;
 pub mod system;
+#[cfg(test)]
+mod test_spans;
 pub mod timer;
 pub mod unit_constants;
 pub mod units;
@@ -309,6 +311,11 @@ fn spawn_timed<F>(
         name,
         elapsed_ms = tracing::field::Empty,
         success = tracing::field::Empty,
+        // Set by `ReloadCache::get`, for the collectors that have one
+        cache_hit = tracing::field::Empty,
+        // OTLP export turns these into the span's status
+        otel.status_code = tracing::field::Empty,
+        otel.status_description = tracing::field::Empty,
     );
     let recording_span = span.clone();
     join_set.spawn(
@@ -329,6 +336,10 @@ fn spawn_timed<F>(
             let elapsed = task_first_poll.elapsed();
             recording_span.record("elapsed_ms", elapsed.as_secs_f64() * 1000.0);
             recording_span.record("success", result.is_ok());
+            if let Err(err) = &result {
+                recording_span.record("otel.status_code", "ERROR");
+                recording_span.record("otel.status_description", format!("{err:#}"));
+            }
             (name.to_string(), result, start_offset, elapsed)
         }
         .instrument(span),
@@ -432,9 +443,9 @@ pub async fn stat_collector(
 
     loop {
         let collect_start_time = Instant::now();
-        // Kept alive for the whole iteration so its reported duration covers
-        // the full run (spawn + drain), not just the synchronous spawn phase
-        // below where `run_guard` is held.
+        // Entered here to spawn the collectors and again to drain them. OTLP
+        // export ends a span when it is last exited, not when it is dropped, so
+        // without the latter its duration would be that of the spawning alone.
         let run_span = tracing::info_span!("stat_collector_run");
         let run_guard = run_span.enter();
         info!("Starting stat collection run");
@@ -787,7 +798,7 @@ pub async fn stat_collector(
         let mut timings: Vec<CollectorTiming> = Vec::new();
         let mut self_stats_pending = config.self_stats.enabled;
         loop {
-            let Some(res) = join_set.join_next().await else {
+            let Some(res) = join_set.join_next().instrument(run_span.clone()).await else {
                 if !self_stats_pending {
                     break;
                 }
@@ -992,5 +1003,25 @@ mod tests {
             failures["other"],
             "collector panicked: non-string panic payload"
         );
+    }
+
+    #[tokio::test]
+    async fn test_spawn_timed_marks_failed_span_as_error() {
+        let (spans, _guard) = crate::test_spans::capture();
+        let mut join_set = tokio::task::JoinSet::new();
+        spawn_timed(&mut join_set, "good", Instant::now(), async { Ok(()) });
+        spawn_timed(&mut join_set, "bad", Instant::now(), async {
+            Err(anyhow::anyhow!("inner").context("outer"))
+        });
+        while join_set.join_next().await.is_some() {}
+
+        let collector = |name| spans.find("collector", "name", name);
+        let good = collector("good");
+        assert_eq!(good["success"], "true");
+        assert!(!good.contains_key("otel.status_code"));
+        let bad = collector("bad");
+        assert_eq!(bad["success"], "false");
+        assert_eq!(bad["otel.status_code"], "ERROR");
+        assert_eq!(bad["otel.status_description"], "outer: inner");
     }
 }

@@ -1,5 +1,6 @@
 //! Runs `systemd-analyze` with a time limit, for the collectors that need it.
 
+use std::ffi::OsStr;
 use std::io::{Error, ErrorKind, Read, Result};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
@@ -11,8 +12,39 @@ use std::time::{Duration, Instant};
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Run `systemd-analyze`, blocking until it exits or is killed.
-pub(crate) fn run<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Result<Output> {
-    output_with_timeout(Command::new("systemd-analyze").args(args), TIMEOUT)
+///
+/// Call it through `spawn_blocking`, or its span has no parent.
+pub(crate) fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<Output> {
+    let verb = args.first().map(|arg| arg.as_ref().to_string_lossy());
+    let span = tracing::debug_span!(
+        "systemd_analyze",
+        verb = verb.as_deref(),
+        exit_code = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+        otel.status_description = tracing::field::Empty,
+    );
+    let result =
+        span.in_scope(|| output_with_timeout(Command::new("systemd-analyze").args(args), TIMEOUT));
+    match &result {
+        // Not an error by itself: `verify` fails if any unit has a problem
+        Ok(output) => {
+            span.record("exit_code", output.status.code());
+        }
+        Err(err) => {
+            span.record("otel.status_code", "ERROR");
+            span.record("otel.status_description", err.to_string());
+        }
+    }
+    result
+}
+
+/// `tokio::task::spawn_blocking`, but staying in the current span: tracing
+/// doesn't carry it over to the blocking thread.
+pub(crate) fn spawn_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || span.in_scope(work))
 }
 
 /// `Command::output()`, but killing the process once `timeout` has passed, and
@@ -94,6 +126,18 @@ mod tests {
             .expect_err("command is killed");
         assert_eq!(err.kind(), ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn test_run_records_outcome_on_span() {
+        let (spans, _guard) = crate::test_spans::capture();
+        let result = run(&["--version"]);
+        let span = spans.find("systemd_analyze", "verb", "--version");
+        // Not every machine that runs the tests has it
+        match result {
+            Ok(_) => assert_eq!(span["exit_code"], "0"),
+            Err(_) => assert_eq!(span["otel.status_code"], "ERROR"),
+        }
     }
 
     #[test]
