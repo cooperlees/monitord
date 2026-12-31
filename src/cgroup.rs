@@ -243,7 +243,7 @@ fn parse_memory_limit(contents: &str) -> Option<u64> {
 
 /// Extract a `key value` field from space-separated cgroup keyed files
 /// (`cpu.stat` uses `usage_usec 123`).
-fn keyed_u64(contents: &str, key: &str) -> Option<u64> {
+pub(crate) fn keyed_u64(contents: &str, key: &str) -> Option<u64> {
     let prefix = format!("{key} ");
     contents
         .lines()
