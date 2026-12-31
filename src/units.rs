@@ -751,6 +751,17 @@ struct PerUnitOutcome {
     duration_ms: f64,
 }
 
+/// Whether to collect `TimerStats` for a unit.
+///
+/// A masked timer has none: it triggers no unit and all its settings are
+/// systemd's defaults. It is still listed if it was enabled when it was masked.
+fn wants_timer_stats(unit: &ListedUnit, config: &crate::config::TimersConfig) -> bool {
+    config.enabled
+        && unit.name.ends_with(SYSTEMD_TIMER_SUFFIX)
+        && unit.load_state != "masked"
+        && name_is_wanted(&unit.name, &config.allowlist, &config.blocklist)
+}
+
 /// Pull all units from dbus and count how system is setup and behaving
 #[tracing::instrument(level = "debug", skip(config, connection))]
 pub async fn parse_unit_state(
@@ -893,14 +904,7 @@ pub async fn parse_unit_state(
                 }
 
                 // Collect timer stats
-                if config.timers.enabled
-                    && unit.name.ends_with(SYSTEMD_TIMER_SUFFIX)
-                    && name_is_wanted(
-                        &unit.name,
-                        &config.timers.allowlist,
-                        &config.timers.blocklist,
-                    )
-                {
+                if wants_timer_stats(&unit, &config.timers) {
                     match crate::timer::collect_timer_stats(&connection, &unit).await {
                         Ok(ts) => outcome.timer_stats_entry = Some(ts),
                         Err(err) => error!("Failed to get {} stats: {:#?}", &unit.name, err),
@@ -1102,6 +1106,30 @@ mod tests {
         // Blocklist short-circuit must NOT count as a D-Bus fetch.
         assert!(!did_fetch);
         Ok(())
+    }
+
+    #[test]
+    fn test_wants_timer_stats() {
+        let mut config = crate::config::TimersConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let timer = get_unit_file();
+        assert!(wants_timer_stats(&timer, &config));
+
+        let mut masked = get_unit_file();
+        masked.load_state = "masked".to_string();
+        assert!(!wants_timer_stats(&masked, &config));
+
+        let mut service = get_unit_file();
+        service.name = "apport-autoreport.service".to_string();
+        assert!(!wants_timer_stats(&service, &config));
+
+        config.blocklist = HashSet::from([timer.name.clone()]);
+        assert!(!wants_timer_stats(&timer, &config));
+        config.blocklist.clear();
+        config.enabled = false;
+        assert!(!wants_timer_stats(&timer, &config));
     }
 
     #[test]

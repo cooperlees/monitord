@@ -117,6 +117,7 @@ VERIFY_HIDDEN_DIR = "/root/monitord-verify-ci"
 # Its service never exits, so it has no next run, which is infinity over D-Bus
 # and left out over varlink (#258)
 RUNNING_TIMER = "monitord-running-ci.timer"
+MASKED_TIMER = "monitord-masked-ci.timer"
 CGROUP_FIXTURE_UNIT = """[Unit]
 Description=monitord cgroupfs fixture: all accounting on plus memory limits
 
@@ -737,6 +738,37 @@ def assert_running_timer(outputs: dict[str, Stats]) -> None:
             if stats.get(key) != NOT_SET:
                 raise SystemExit(f"FAIL: {path_name}: {key} is {stats.get(key)}")
         print(f"PASS: {path_name}: {RUNNING_TIMER} has no next run")
+
+
+def install_masked_timer(container: str) -> None:
+    step("Installing a timer that was enabled when it was masked")
+    unit_dir = "/run/systemd/system"
+    service = MASKED_TIMER.replace(".timer", ".service")
+    write_container_file(container, f"{unit_dir}/{service}", "[Service]\nExecStart=/bin/true\n")
+    write_container_file(
+        container,
+        f"{unit_dir}/{MASKED_TIMER}",
+        "[Timer]\nOnCalendar=yearly\n[Install]\nWantedBy=timers.target\n",
+    )
+    # Undo the mask of a previous run, as a masked unit can't be enabled
+    docker_exec(container, "systemctl", "unmask", MASKED_TIMER)
+    docker_exec(container, "systemctl", "daemon-reload")
+    docker_exec(container, "systemctl", "enable", MASKED_TIMER)
+    docker_exec(container, "systemctl", "mask", "--now", MASKED_TIMER)
+    listed = docker_exec(container, "systemctl", "list-units", "--all", "--plain", MASKED_TIMER)
+    if "masked" not in listed:
+        raise SystemExit(f"FAIL: {MASKED_TIMER} is not listed as masked: {listed!r}")
+
+
+def assert_masked_timer(outputs: dict[str, tuple[Stats, str]]) -> None:
+    step("Asserting a masked timer has no stats and logs no error")
+    for path_name, (stats, log) in outputs.items():
+        keys = [key for key in stats if key.startswith(f"monitord.timers.{MASKED_TIMER}.")]
+        if keys:
+            raise SystemExit(f"FAIL: {path_name}: a masked timer has stats: {keys}")
+        if f"{MASKED_TIMER}: No service unit name" in log:
+            raise SystemExit(f"FAIL: {path_name}: a masked timer logs an error")
+        print(f"PASS: {path_name}: nothing about {MASKED_TIMER}")
 
 
 def assert_verify_failures(container: str, outputs: dict[str, Stats]) -> None:
@@ -2066,6 +2098,7 @@ def main() -> None:
     install_mixed_case_fixture(args.container)
     install_verify_fixtures(args.container)
     install_running_timer(args.container)
+    install_masked_timer(args.container)
     install_machine_fixture(args.container)
     install_current_machine_fixture(args.container)
 
@@ -2097,6 +2130,9 @@ def main() -> None:
     assert_mixed_case_names({"varlink": varlink_stats, "dbus": dbus_stats})
     assert_verify_failures(args.container, {"varlink": varlink_stats, "dbus": dbus_stats})
     assert_running_timer({"varlink": varlink_stats, "dbus": dbus_stats})
+    assert_masked_timer(
+        {"varlink": (varlink_stats, varlink_log), "dbus": (dbus_stats, dbus_log)}
+    )
     assert_cgroup_fixture_values({"varlink": varlink_stats, "dbus": dbus_stats})
     compare_outputs(dbus_stats, varlink_stats)
     assert_machine_fetch_counters(dbus_stats, varlink_stats)
