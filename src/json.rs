@@ -531,6 +531,15 @@ fn flatten_verify_stats(
         flat_stats.insert(format!("{base_metric_name}.{unit_type}"), (*count).into());
     }
 
+    // Add one key per failing unit, with the number of problems reported for it
+    let failing_units_base = gen_base_metric_key(key_prefix, "verify.failing_units");
+    for (unit_name, problem_count) in &verify_stats.failing_units {
+        flat_stats.insert(
+            format!("{failing_units_base}.{unit_name}"),
+            (*problem_count).into(),
+        );
+    }
+
     flat_stats
 }
 
@@ -964,6 +973,9 @@ mod tests {
   "verify.failing.service": 2,
   "verify.failing.slice": 1,
   "verify.failing.total": 3,
+  "verify.failing_units.another.service": 1,
+  "verify.failing_units.unittest.service": 2,
+  "verify.failing_units.unittest.slice": 1,
   "version": "255.7-1.fc40"
 }"###;
 
@@ -1019,6 +1031,11 @@ mod tests {
             boot_blame: None,
             verify_stats: Some(crate::verify::VerifyStats {
                 total: 3,
+                failing_units: HashMap::from([
+                    ("another.service".to_string(), 1),
+                    ("unittest.service".to_string(), 2),
+                    ("unittest.slice".to_string(), 1),
+                ]),
                 by_type: HashMap::from([("service".to_string(), 2), ("slice".to_string(), 1)]),
             }),
             security_stats: Some(crate::security::SecurityStats {
@@ -1168,7 +1185,7 @@ mod tests {
     #[test]
     fn test_flatten_map() {
         let json_flat_map = flatten_stats(&return_monitord_stats(), "");
-        assert_eq!(173, json_flat_map.len());
+        assert_eq!(176, json_flat_map.len());
     }
 
     #[test]
@@ -1238,6 +1255,57 @@ mod tests {
         for (key, _value) in json_flat_unserialized.iter() {
             assert!(key.starts_with("monitord."));
         }
+    }
+
+    #[test]
+    fn test_flatten_verify_stats_reports_failing_units() {
+        let stats = Some(crate::verify::VerifyStats {
+            total: 3,
+            failing_units: HashMap::from([
+                ("a.service".to_string(), 2),
+                ("b.slice".to_string(), 1),
+                ("getty@.service".to_string(), 1),
+            ]),
+            by_type: HashMap::from([("service".to_string(), 2), ("slice".to_string(), 1)]),
+        });
+        let flat = flatten_verify_stats(&stats, "");
+        assert_eq!(flat["verify.failing.total"], serde_json::Value::from(3u64));
+        assert_eq!(
+            flat["verify.failing.service"],
+            serde_json::Value::from(2u64)
+        );
+        assert_eq!(flat["verify.failing.slice"], serde_json::Value::from(1u64));
+        assert_eq!(
+            flat["verify.failing_units.a.service"],
+            serde_json::Value::from(2u64)
+        );
+        assert_eq!(
+            flat["verify.failing_units.b.slice"],
+            serde_json::Value::from(1u64)
+        );
+        assert_eq!(
+            flat["verify.failing_units.getty@.service"],
+            serde_json::Value::from(1u64)
+        );
+        assert_eq!(flat.len(), 6);
+
+        // A machine prefix moves every key below its own namespace.
+        let prefixed = flatten_verify_stats(&stats, "machines.foo");
+        assert_eq!(
+            prefixed["machines.foo.verify.failing_units.a.service"],
+            serde_json::Value::from(2u64)
+        );
+        assert_eq!(prefixed.len(), 6);
+    }
+
+    #[test]
+    fn test_flatten_verify_stats_without_failures() {
+        let flat = flatten_verify_stats(&Some(crate::verify::VerifyStats::default()), "");
+        assert_eq!(flat.len(), 1);
+        assert_eq!(flat["verify.failing.total"], serde_json::Value::from(0u64));
+        assert!(!flat
+            .keys()
+            .any(|key| key.starts_with("verify.failing_units.")));
     }
 
     /// Ensure `UnitCounters` covers every scalar (non-hashmap) field of `SystemdUnitStats`.

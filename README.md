@@ -64,7 +64,7 @@ monitord collects systemd health metrics via D-Bus (and optionally Varlink) and 
 - **Boot blame** — the N slowest units at boot, similar to `systemd-analyze blame`
 - **D-Bus daemon stats** — connection counts, match rules, and per-peer/per-cgroup/per-user breakdowns (dbus-broker and dbus-daemon)
 - **Containers** — recursively collects the same metrics from containers registered with `systemd-machined` (e.g. systemd-nspawn; VMs are skipped)
-- **Unit verification** — runs `systemd-analyze verify` and reports failing unit counts by type, cached for 10 minutes by default
+- **Unit verification** — runs `systemd-analyze verify` and reports failing unit counts by type and the problem count for each failing unit, cached for 10 minutes by default
 - **Security exposure** — runs `systemd-analyze security` and reports each service's exposure score, cached as scores rarely change (see [Security exposure scores](#security-exposure-scores))
 - **systemd-report sources** — opt-in pass-through of every other `io.systemd.Metrics` source in `/run/systemd/report/` (systemd v260+, see [systemd-report sources](#systemd-report-sources))
 
@@ -689,6 +689,10 @@ This sample is from a host with no containers, so it deliberately omits the
 here, just prefixed per machine — see [Machines support](#machines-support) — so
 they are not repeated below.
 
+`verify.failing.<type>` counts failing units by type. `verify.failing_units.<unit>`
+reports how many problems `systemd-analyze verify` found for each failing unit;
+a problem in a template's file is counted once under the template's name (`foo@.service`).
+
 ```json
 {
   "boot.blame.cpe_chef.service": 103.05,
@@ -881,6 +885,12 @@ they are not repeated below.
   "verify.failing.slice": 1,
   "verify.failing.socket": 1,
   "verify.failing.total": 6,
+  "verify.failing_units.cpe_chef.service": 2,
+  "verify.failing_units.dnf5-automatic.service": 1,
+  "verify.failing_units.systemd-journald.socket": 1,
+  "verify.failing_units.systemd-logind.service": 1,
+  "verify.failing_units.systemd-networkd-wait-online.service": 1,
+  "verify.failing_units.user.slice": 1,
   "version": "255.7-1.fc40"
 }
 ```
