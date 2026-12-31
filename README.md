@@ -1038,6 +1038,7 @@ already covers them.
 
 Many metrics are serialized as integers. Here are the enum mappings:
 
+<!-- metric-value-reference:start -->
 **system-state**
 
 | Value | State |
@@ -1132,6 +1133,7 @@ Many metrics are serialized as integers. Here are the enum mappings:
 Note the `unknown` sentinel is `255` (`u8::MAX`), not `0` — `0` means an
 explicit `false`. Alerting rules should treat `255` as "no data", not as
 "not required for online".
+<!-- metric-value-reference:end -->
 
 ## dbus stats
 
@@ -1175,6 +1177,21 @@ Ensure the following pass before submitting a PR (CI checks):
 - `cargo test`
 - `cargo clippy`
 - `cargo fmt`
+
+### Metric value reference
+
+The [Metric Value Reference](#metric-value-reference) tables in this README are
+generated from the state enums in `src/networkd.rs`, `src/system.rs` and
+`src/unit_constants.rs`. Print them, check the README is in sync, or rewrite it:
+
+```bash
+cargo run --example metric_value_reference
+cargo run --example metric_value_reference -- --check
+cargo run --example metric_value_reference -- --update
+```
+
+`cargo test` runs the same check, so a changed enum value or name fails the
+build until the README is regenerated with `--update`.
 
 ### Releasing a new version
 
