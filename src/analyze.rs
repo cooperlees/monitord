@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use std::io::{Error, ErrorKind, Read, Result};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,14 @@ pub(crate) fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<Output> {
         // Not an error by itself: `verify` fails if any unit has a problem
         Ok(output) => {
             span.record("exit_code", output.status.code());
+            // It has no exit code then, which would look like nothing happened
+            if let Some(signal) = output.status.signal() {
+                span.record("otel.status_code", "ERROR");
+                span.record(
+                    "otel.status_description",
+                    format!("killed by signal {signal}"),
+                );
+            }
         }
         Err(err) => {
             span.record("otel.status_code", "ERROR");

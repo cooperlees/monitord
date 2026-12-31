@@ -97,8 +97,8 @@ where
         }
     }
 
-    /// Records `cache_hit` on the calling collector's span, unless the cache is
-    /// off.
+    /// Records `cache_hit` on the current span, unless the cache is off. Only
+    /// the `collector` span has that field; on any other this does nothing.
     pub async fn get(&self) -> Option<S> {
         let key = self.key.as_ref()?;
         let stats = self.lookup(key).await;

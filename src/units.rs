@@ -780,6 +780,9 @@ fn needs_oneshot_check(
 }
 
 /// Whether collecting this unit takes more than its `ListUnits` entry.
+///
+/// Only decides if the unit gets a `unit_collect` span, so it has to match what
+/// the per-unit task in `parse_unit_state` fetches.
 fn needs_dbus_fetch(unit: &ListedUnit, config: &crate::config::Config) -> bool {
     let units = &config.units;
     let state_needs_fetch = || {
