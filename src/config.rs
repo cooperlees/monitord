@@ -92,6 +92,12 @@ impl Default for Pid1Config {
     }
 }
 
+/// `[self]`: resource usage of the monitord process itself
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SelfStatsConfig {
+    pub enabled: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SystemStateConfig {
     pub enabled: bool,
@@ -395,6 +401,7 @@ pub struct Config {
     pub monitord: MonitordConfig,
     pub networkd: NetworkdConfig,
     pub pid1: Pid1Config,
+    pub self_stats: SelfStatsConfig,
     pub services: HashSet<String>,
     pub system_state: SystemStateConfig,
     pub timers: TimersConfig,
@@ -464,6 +471,11 @@ impl TryFrom<Ini> for Config {
 
         // [pid1] section
         config.pid1.enabled = read_config_bool(&ini_config, "pid1", "enabled")?;
+
+        // [self] section. Optional, as configs from before it existed lack it
+        if let Some(enabled) = read_config_optional_bool(&ini_config, "self", "enabled")? {
+            config.self_stats.enabled = enabled;
+        }
 
         // [services] section
         let config_map = ini_config.get_map().unwrap_or(IndexMap::from([]));
@@ -706,6 +718,7 @@ const KNOWN_SECTION_KEYS: &[(&str, &[&str])] = &[
     ),
     ("networkd", &["enabled", "varlink", "link_state_dir"]),
     ("pid1", &["enabled"]),
+    ("self", &["enabled"]),
     ("system-state", &["enabled", "varlink"]),
     ("timers", &["enabled"]),
     (
@@ -873,6 +886,9 @@ varlink = false
 link_state_dir = /links
 
 [pid1]
+enabled = true
+
+[self]
 enabled = true
 
 [services]
@@ -1236,6 +1252,7 @@ varlink = false
                 link_state_dir: "/links".into(),
             },
             pid1: Pid1Config { enabled: true },
+            self_stats: SelfStatsConfig { enabled: true },
             services: HashSet::from([String::from("foo.service"), String::from("bar.service")]),
             system_state: SystemStateConfig {
                 enabled: true,

@@ -66,6 +66,7 @@ Single-crate project (both library and binary). The binary (`main.rs`) parses CL
 - `units.rs` — Systemd unit counting and per-service stats (with allowlist/blocklist)
 - `networkd.rs` — systemd-networkd interface state tracking
 - `pid1.rs` — PID 1 process stats from procfs (Linux-only, gated with `cfg(target_os = "linux")`)
+- `self_stats.rs` — monitord's own CPU, memory, FD, IO and pressure stats, from `/proc/self` and its cgroup
 - `system.rs` — Systemd version and system state
 - `timer.rs` — Timer unit statistics
 - `machines.rs` — Container stats; recursively opens D-Bus connections to each container and collects the same stat types

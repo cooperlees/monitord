@@ -114,6 +114,23 @@ fn flatten_pid1(
     ]
 }
 
+fn flatten_self_stats(
+    optional_self_stats: &Option<crate::self_stats::SelfStats>,
+    key_prefix: &str,
+) -> Vec<(String, serde_json::Value)> {
+    let mut flat_stats = Vec::new();
+    let base_metric_name = gen_base_metric_key(key_prefix, "self");
+    if let Ok(serde_json::Value::Object(map)) = serde_json::to_value(optional_self_stats) {
+        for (field_name, value) in map {
+            // Fields without data are null
+            if value.is_number() {
+                flat_stats.push((format!("{base_metric_name}.{field_name}"), value));
+            }
+        }
+    }
+    flat_stats
+}
+
 fn flatten_unit_files_scope(
     scope: &units::UnitFilesScope,
     base: &str,
@@ -724,6 +741,7 @@ fn flatten_stats(
     ));
     flat_stats.extend(flatten_networkd(&stats_struct.networkd, key_prefix));
     flat_stats.extend(flatten_pid1(&stats_struct.pid1, key_prefix));
+    flat_stats.extend(flatten_self_stats(&stats_struct.self_stats, key_prefix));
     flat_stats.insert(
         gen_base_metric_key(key_prefix, "system-state"),
         (stats_struct.system_state as u64).into(),
@@ -864,6 +882,21 @@ mod tests {
   "security.services.unittest.service.exposure": 9.6,
   "security.services.unittest.service.failed_checks.PrivateDevices": 0.2,
   "security.services.unittest.service.predicate": 6,
+  "self.cpu_children_usec": 3,
+  "self.cpu_pressure_usec": 14,
+  "self.cpu_system_usec": 2,
+  "self.cpu_throttled_usec": 13,
+  "self.cpu_user_usec": 1,
+  "self.fd_count": 7,
+  "self.fd_limit": 8,
+  "self.io_read_bytes": 11,
+  "self.io_write_bytes": 12,
+  "self.major_faults": 10,
+  "self.memory_anon_bytes": 6,
+  "self.memory_peak_bytes": 5,
+  "self.memory_pressure_usec": 15,
+  "self.memory_rss_bytes": 4,
+  "self.threads": 9,
   "services.unittest.service.active_enter_timestamp": 0,
   "services.unittest.service.active_exit_timestamp": 0,
   "services.unittest.service.cpuusage_nsec": 0,
@@ -956,6 +989,25 @@ mod tests {
                 memory_usage_bytes: 69,
                 fd_count: 69,
                 tasks: 1,
+            }),
+            self_stats: Some(crate::self_stats::SelfStats {
+                cpu_user_usec: 1,
+                cpu_system_usec: 2,
+                cpu_children_usec: 3,
+                memory_rss_bytes: Some(4),
+                memory_peak_bytes: Some(5),
+                memory_anon_bytes: Some(6),
+                fd_count: 7,
+                fd_limit: Some(8),
+                threads: 9,
+                major_faults: 10,
+                io_read_bytes: Some(11),
+                io_write_bytes: Some(12),
+                cpu_throttled_usec: Some(13),
+                cpu_pressure_usec: Some(14),
+                memory_pressure_usec: Some(15),
+                // No data must be left out, not reported as 0
+                io_pressure_usec: None,
             }),
             system_state: crate::system::SystemdSystemState::running,
             units: crate::units::SystemdUnitStats::default(),
@@ -1116,7 +1168,7 @@ mod tests {
     #[test]
     fn test_flatten_map() {
         let json_flat_map = flatten_stats(&return_monitord_stats(), "");
-        assert_eq!(158, json_flat_map.len());
+        assert_eq!(173, json_flat_map.len());
     }
 
     #[test]

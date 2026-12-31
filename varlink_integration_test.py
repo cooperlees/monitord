@@ -168,6 +168,7 @@ FIXTURE_UNITS: dict[str, dict[str, str]] = {
 #   monitord.pid1.*             procfs values, change between sequential runs
 #   machines.*.pid1.*           same, inside containers (fd counts move as
 #                               connections come and go between the runs)
+#   monitord.self.*             monitord's own usage, differs between processes
 #   stat_collection_run_time_ms end-to-end wall time, also varies
 #   collector_timings.*         per-collector wall times, vary between runs
 #   collection_timings.*        inner units phase timings vary between runs, and
@@ -187,6 +188,7 @@ FIXTURE_UNITS: dict[str, dict[str, str]] = {
 #                               process/task counts and the unset sentinels.
 EXCLUDED_KEY_PARTS: tuple[str, ...] = (
     ".pid1.",
+    ".self.",
     "stat_collection_run_time_ms",
     "collector_timings.",
     "collection_timings.",

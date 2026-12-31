@@ -217,6 +217,11 @@ link_state_dir = /run/systemd/netif/links
 [pid1]
 enabled = true
 
+# Resource usage of monitord itself (self.*): CPU, memory, file descriptors,
+# threads, IO and pressure. Off unless set
+[self]
+enabled = true
+
 # Services to grab extra stats for. Names here and in every allowlist and
 # blocklist ignore case
 # .service is important as that's what DBus returns from `list_units`
@@ -1243,6 +1248,18 @@ The `[dbus]` collector requires permission to call `org.freedesktop.DBus.Debug.S
 **PID 1 stats unavailable**
 
 PID 1 stats require Linux with procfs mounted at `/proc`. This collector is compiled out on non-Linux targets. If `/proc` is not available (some container runtimes), disable with `enabled = false` in `[pid1]`.
+
+**How much does monitord itself use?**
+
+Set `enabled = true` in `[self]`. It needs no privileges.
+
+- `self.cpu_children_usec` is the CPU time of `systemd-analyze`, which `[verify]` and `[security]`
+  run. It is not part of `cpu_user_usec` or `cpu_system_usec`.
+- `self.fd_count` nearing `self.fd_limit`, or `self.memory_anon_bytes` that keeps growing in daemon
+  mode, points to a leak.
+- `self.{cpu,io,memory}_pressure_usec` and `self.cpu_throttled_usec` cover monitord's whole cgroup.
+  Growth there means it was waiting for the host, not doing work. They are missing if the kernel has
+  no PSI or cgroup v2.
 
 **Collector errors don't crash monitord**
 

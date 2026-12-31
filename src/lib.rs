@@ -49,6 +49,7 @@ pub(crate) mod reload_cache;
 pub mod report;
 pub mod report_collector;
 pub mod security;
+pub mod self_stats;
 pub mod system;
 pub mod timer;
 pub mod unit_constants;
@@ -232,6 +233,10 @@ pub struct MonitordStats {
     /// keyed by source. `None` unless `[report] collect = true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub report: Option<report_collector::ReportStats>,
+    /// Resource usage of the monitord process itself. `None` unless
+    /// `[self] enabled = true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub self_stats: Option<self_stats::SelfStats>,
 }
 
 /// Print statistics in the format set in configuration
@@ -768,7 +773,7 @@ pub async fn stat_collector(
             );
         }
 
-        if join_set.len() == 1 {
+        if join_set.len() == 1 && !config.self_stats.enabled {
             warn!("No collectors except systemd version scheduled to run. Exiting");
         }
 
@@ -780,7 +785,25 @@ pub async fn stat_collector(
         // Drain join_set, collect per-collector timings + log per-collector failures
         had_error = false;
         let mut timings: Vec<CollectorTiming> = Vec::new();
-        while let Some(res) = join_set.join_next().await {
+        let mut self_stats_pending = config.self_stats.enabled;
+        loop {
+            let Some(res) = join_set.join_next().await else {
+                if !self_stats_pending {
+                    break;
+                }
+                // Last, so it includes what the other collectors used. Its
+                // start offset is from here: it isn't meant to run in parallel.
+                self_stats_pending = false;
+                run_span.in_scope(|| {
+                    spawn_timed(
+                        &mut join_set,
+                        "self",
+                        Instant::now(),
+                        crate::self_stats::update_self_stats(locked_monitord_stats.clone()),
+                    )
+                });
+                continue;
+            };
             match res {
                 Ok((name, collector_result, start_offset, elapsed)) => {
                     let success = collector_result.is_ok();
