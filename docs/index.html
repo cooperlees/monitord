@@ -295,7 +295,7 @@
 <li><strong>Boot blame</strong> — the N slowest units at boot, similar to <code>systemd-analyze blame</code></li>
 <li><strong>D-Bus daemon stats</strong> — connection counts, match rules, and per-peer/per-cgroup/per-user breakdowns (dbus-broker and dbus-daemon)</li>
 <li><strong>Containers</strong> — recursively collects the same metrics from containers registered with <code>systemd-machined</code> (e.g. systemd-nspawn; VMs are skipped)</li>
-<li><strong>Unit verification</strong> — runs <code>systemd-analyze verify</code> and reports failing unit counts by type, cached for 10 minutes by default</li>
+<li><strong>Unit verification</strong> — runs <code>systemd-analyze verify</code> and reports failing unit counts by type and the problem count for each failing unit, cached for 10 minutes by default</li>
 <li><strong>Security exposure</strong> — runs <code>systemd-analyze security</code> and reports each service's exposure score, cached as scores rarely change (see <a href="#security-exposure-scores">Security exposure scores</a>)</li>
 <li><strong>systemd-report sources</strong> — opt-in pass-through of every other <code>io.systemd.Metrics</code> source in <code>/run/systemd/report/</code> (systemd v260+, see <a href="#systemd-report-sources">systemd-report sources</a>)</li>
 </ul>
@@ -431,6 +431,11 @@ link_state_dir = /run/systemd/netif/links
 
 # Enable grabbing PID 1 stats via procfs
 [pid1]
+enabled = true
+
+# Resource usage of monitord itself (self.*): CPU, memory, file descriptors,
+# threads, IO and pressure. Off unless set
+[self]
 enabled = true
 
 # Services to grab extra stats for. Names here and in every allowlist and
@@ -1019,6 +1024,12 @@ only, or run monitord inside each machine instead of collecting from the host.</
 inside the machine. Set <code>PrivateUsers=no</code> in <code>/etc/systemd/nspawn/&lt;machine&gt;.nspawn</code> to
 collect from them.</p>
 <h2>Output Formats</h2>
+<p>The D-Bus <code>Manager.Version</code> property and varlink <code>Manager.Describe</code> reply
+share the <a href="https://github.com/cooperlees/monitord/blob/main/src/system.rs">SystemdVersion parser</a>.
+After an optional <code>v</code>, only the leading number is required. <code>json</code> and <code>json-pretty</code>
+report <code>major</code>, <code>minor</code>, <code>revision</code> and <code>os</code>. The <a href="https://github.com/cooperlees/monitord/blob/main/src/json.rs">json-flat formatter</a>
+uses <code>Display</code> to keep the original separators, so <code>262-1.fc46</code> and
+<code>262.1.fc46</code> stay distinct even though both produce the same four fields.</p>
 <h3>json</h3>
 <p>Normal <code>serde_json</code> non pretty JSON. All on one line. Most compact format.</p>
 <h3>json-flat</h3>
@@ -1031,6 +1042,9 @@ clear and consistent when these keys are transformed into Prometheus metric name
 <code>machines.&lt;name&gt;.*</code> key space. Those keys duplicate the top level ones documented
 here, just prefixed per machine — see <a href="#machines-support">Machines support</a> — so
 they are not repeated below.</p>
+<p><code>verify.failing.&lt;type&gt;</code> counts failing units by type. <code>verify.failing_units.&lt;unit&gt;</code>
+reports how many problems <code>systemd-analyze verify</code> found for each failing unit;
+a problem in a template's file is counted once under the template's name (<code>foo@.service</code>).</p>
 <pre><code class="language-json">{
   &quot;boot.blame.cpe_chef.service&quot;: 103.05,
   &quot;boot.blame.dev-ttyS0.device&quot;: 15.809,
@@ -1222,6 +1236,12 @@ they are not repeated below.</p>
   &quot;verify.failing.slice&quot;: 1,
   &quot;verify.failing.socket&quot;: 1,
   &quot;verify.failing.total&quot;: 6,
+  &quot;verify.failing_units.cpe_chef.service&quot;: 2,
+  &quot;verify.failing_units.dnf5-automatic.service&quot;: 1,
+  &quot;verify.failing_units.systemd-journald.socket&quot;: 1,
+  &quot;verify.failing_units.systemd-logind.service&quot;: 1,
+  &quot;verify.failing_units.systemd-networkd-wait-online.service&quot;: 1,
+  &quot;verify.failing_units.user.slice&quot;: 1,
   &quot;version&quot;: &quot;255.7-1.fc40&quot;
 }
 </code></pre>
@@ -1428,6 +1448,7 @@ not need an inner split — the outer <code>collector_timings.&lt;name&gt;.elaps
 already covers them.</p>
 <h3>Metric Value Reference</h3>
 <p>Many metrics are serialized as integers. Here are the enum mappings:</p>
+<!-- metric-value-reference:start -->
 <p><strong>system-state</strong></p>
 <table>
 <thead>
@@ -1723,6 +1744,8 @@ already covers them.</p>
 <p>Note the <code>unknown</code> sentinel is <code>255</code> (<code>u8::MAX</code>), not <code>0</code> — <code>0</code> means an
 explicit <code>false</code>. Alerting rules should treat <code>255</code> as "no data", not as
 "not required for online".</p>
+<!-- metric-value-reference:end -->
+
 <h2>dbus stats</h2>
 <p>You're going to need to be root or allow permissiong to pull dbus stats.
 For dbus-broker here is example config allow a user <code>monitord</code> to query
@@ -1763,6 +1786,16 @@ unattributed system-broker count, not proof that root owns those descriptors.</p
 <li><code>cargo clippy</code></li>
 <li><code>cargo fmt</code></li>
 </ul>
+<h3>Metric value reference</h3>
+<p>The <a href="#metric-value-reference">Metric Value Reference</a> tables in this README are
+generated from the state enums in <code>src/networkd.rs</code>, <code>src/system.rs</code> and
+<code>src/unit_constants.rs</code>. Print them, check the README is in sync, or rewrite it:</p>
+<pre><code class="language-bash">cargo run --example metric_value_reference
+cargo run --example metric_value_reference -- --check
+cargo run --example metric_value_reference -- --update
+</code></pre>
+<p><code>cargo test</code> runs the same check, so a changed enum value or name fails the
+build until the README is regenerated with <code>--update</code>.</p>
 <h3>Releasing a new version</h3>
 <ol>
 <li>Increment the version in <code>Cargo.toml</code></li>
@@ -1830,6 +1863,17 @@ Machines support.</p>
 <p>The <code>[dbus]</code> collector requires permission to call <code>org.freedesktop.DBus.Debug.Stats.GetStats</code>. Either run monitord as root or add a D-Bus policy file — see the <a href="#dbus-stats">dbus stats</a> section.</p>
 <p><strong>PID 1 stats unavailable</strong></p>
 <p>PID 1 stats require Linux with procfs mounted at <code>/proc</code>. This collector is compiled out on non-Linux targets. If <code>/proc</code> is not available (some container runtimes), disable with <code>enabled = false</code> in <code>[pid1]</code>.</p>
+<p><strong>How much does monitord itself use?</strong></p>
+<p>Set <code>enabled = true</code> in <code>[self]</code>. It needs no privileges.</p>
+<ul>
+<li><code>self.cpu_children_usec</code> is the CPU time of <code>systemd-analyze</code>, which <code>[verify]</code> and <code>[security]</code>
+  run. It is not part of <code>cpu_user_usec</code> or <code>cpu_system_usec</code>.</li>
+<li><code>self.fd_count</code> nearing <code>self.fd_limit</code>, or <code>self.memory_anon_bytes</code> that keeps growing in daemon
+  mode, points to a leak.</li>
+<li><code>self.{cpu,io,memory}_pressure_usec</code> and <code>self.cpu_throttled_usec</code> cover monitord's whole cgroup.
+  Growth there means it was waiting for the host, not doing work. They are missing if the kernel has
+  no PSI or cgroup v2.</li>
+</ul>
 <p><strong>Collector errors don't crash monitord</strong></p>
 <p>When an individual collector fails (e.g., networkd not running, D-Bus timeout), monitord logs a warning and continues with the remaining collectors. Check stderr output or increase the log level (<code>-l debug</code>) to see which collectors had issues.</p>
 <p><strong>Large u64 values (18446744073709551615) in output</strong></p>

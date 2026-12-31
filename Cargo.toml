@@ -1,6 +1,6 @@
 [package]
 name = "monitord"
-version = "1.4.1"
+version = "1.5.0"
 authors = ["Cooper Ry Lees <me@cooperlees.com>"]
 license = "GPL-2.0-or-later"
 readme = "README.md"

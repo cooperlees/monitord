@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["MonitordSelfStatsError"],"fn":["get_self_stats","update_self_stats"],"struct":["SelfStats"]};

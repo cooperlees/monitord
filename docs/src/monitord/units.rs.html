@@ -495,760 +495,835 @@
 <a href=#495 id=495 data-nosnippet>495</a>    }
 <a href=#496 id=496 data-nosnippet>496</a>}
 <a href=#497 id=497 data-nosnippet>497</a>
-<a href=#498 id=498 data-nosnippet>498</a><span class="doccomment">/// Parse state of a unit into a `UnitStates` entry for the caller to merge.
-<a href=#499 id=499 data-nosnippet>499</a>///
-<a href=#500 id=500 data-nosnippet>500</a>/// Returns `(did_dbus_fetch, entry)`: `did_dbus_fetch` is true when an actual
-<a href=#501 id=501 data-nosnippet>501</a>/// time-in-state D-Bus fetch was performed, so callers can keep
-<a href=#502 id=502 data-nosnippet>502</a>/// `state_dbus_fetches` honest. Allowlist/blocklist short-circuits return
-<a href=#503 id=503 data-nosnippet>503</a>/// `(false, None)` — the unit is simply not tracked in `unit_states`.
-<a href=#504 id=504 data-nosnippet>504</a></span><span class="attr">#[tracing::instrument(level = <span class="string">"debug"</span>, skip(config, connection))]
-<a href=#505 id=505 data-nosnippet>505</a></span><span class="kw">pub async fn </span>parse_state(
-<a href=#506 id=506 data-nosnippet>506</a>    unit: <span class="kw-2">&amp;</span>ListedUnit,
-<a href=#507 id=507 data-nosnippet>507</a>    config: <span class="kw-2">&amp;</span><span class="kw">crate</span>::config::UnitsConfig,
-<a href=#508 id=508 data-nosnippet>508</a>    connection: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>zbus::Connection&gt;,
-<a href=#509 id=509 data-nosnippet>509</a>) -&gt; <span class="prelude-ty">Result</span>&lt;(bool, <span class="prelude-ty">Option</span>&lt;UnitStates&gt;), MonitordUnitsError&gt; {
-<a href=#510 id=510 data-nosnippet>510</a>    <span class="kw">if </span>!name_is_wanted(
-<a href=#511 id=511 data-nosnippet>511</a>        <span class="kw-2">&amp;</span>unit.name,
-<a href=#512 id=512 data-nosnippet>512</a>        <span class="kw-2">&amp;</span>config.state_stats_allowlist,
-<a href=#513 id=513 data-nosnippet>513</a>        <span class="kw-2">&amp;</span>config.state_stats_blocklist,
-<a href=#514 id=514 data-nosnippet>514</a>    ) {
-<a href=#515 id=515 data-nosnippet>515</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>((<span class="bool-val">false</span>, <span class="prelude-val">None</span>));
-<a href=#516 id=516 data-nosnippet>516</a>    }
-<a href=#517 id=517 data-nosnippet>517</a>    <span class="kw">let </span>active_state = SystemdUnitActiveState::from_str(<span class="kw-2">&amp;</span>unit.active_state)
-<a href=#518 id=518 data-nosnippet>518</a>        .unwrap_or(SystemdUnitActiveState::unknown);
-<a href=#519 id=519 data-nosnippet>519</a>    <span class="kw">let </span>load_state = SystemdUnitLoadState::from_str(<span class="kw-2">&amp;</span>unit.load_state.replace(<span class="string">'-'</span>, <span class="string">"_"</span>))
-<a href=#520 id=520 data-nosnippet>520</a>        .unwrap_or(SystemdUnitLoadState::unknown);
-<a href=#521 id=521 data-nosnippet>521</a>    <span class="kw">let </span><span class="kw-2">mut </span>is_oneshot_service = <span class="bool-val">false</span>;
-<a href=#522 id=522 data-nosnippet>522</a>    <span class="kw">if </span>config.ignore_inactive_oneshot_services
-<a href=#523 id=523 data-nosnippet>523</a>        &amp;&amp; unit.name.ends_with(SYSTEMD_SERVICE_SUFFIX)
-<a href=#524 id=524 data-nosnippet>524</a>        &amp;&amp; <span class="macro">matches!</span>(active_state, SystemdUnitActiveState::inactive)
-<a href=#525 id=525 data-nosnippet>525</a>        &amp;&amp; <span class="macro">matches!</span>(load_state, SystemdUnitLoadState::loaded)
-<a href=#526 id=526 data-nosnippet>526</a>    {
-<a href=#527 id=527 data-nosnippet>527</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(conn) = connection {
-<a href=#528 id=528 data-nosnippet>528</a>            <span class="kw">match </span>is_oneshot_service_unit(conn, unit).<span class="kw">await </span>{
-<a href=#529 id=529 data-nosnippet>529</a>                <span class="prelude-val">Ok</span>(is_oneshot) =&gt; is_oneshot_service = is_oneshot,
-<a href=#530 id=530 data-nosnippet>530</a>                <span class="prelude-val">Err</span>(err) =&gt; <span class="macro">warn!</span>(
-<a href=#531 id=531 data-nosnippet>531</a>                    <span class="string">"Unable to get Service.Type for {} (assuming not oneshot): {:?}"</span>,
-<a href=#532 id=532 data-nosnippet>532</a>                    <span class="kw-2">&amp;</span>unit.name, err
-<a href=#533 id=533 data-nosnippet>533</a>                ),
-<a href=#534 id=534 data-nosnippet>534</a>            }
-<a href=#535 id=535 data-nosnippet>535</a>        }
-<a href=#536 id=536 data-nosnippet>536</a>    }
-<a href=#537 id=537 data-nosnippet>537</a>
-<a href=#538 id=538 data-nosnippet>538</a>    <span class="comment">// Get the state_change_timestamp to determine time in usecs we've been in current state
-<a href=#539 id=539 data-nosnippet>539</a>    </span><span class="kw">let </span><span class="kw-2">mut </span>time_in_state_usecs: <span class="prelude-ty">Option</span>&lt;u64&gt; = <span class="prelude-val">None</span>;
-<a href=#540 id=540 data-nosnippet>540</a>    <span class="kw">let </span><span class="kw-2">mut </span>did_dbus_fetch = <span class="bool-val">false</span>;
-<a href=#541 id=541 data-nosnippet>541</a>    <span class="kw">if </span>config.state_stats_time_in_state {
-<a href=#542 id=542 data-nosnippet>542</a>        time_in_state_usecs = get_time_in_state(connection, unit).<span class="kw">await</span><span class="question-mark">?</span>;
-<a href=#543 id=543 data-nosnippet>543</a>        <span class="comment">// get_time_in_state only issues a D-Bus call when connection is Some;
-<a href=#544 id=544 data-nosnippet>544</a>        // the None path logs an error and returns Ok(None) without calling out.
-<a href=#545 id=545 data-nosnippet>545</a>        </span>did_dbus_fetch = connection.is_some();
-<a href=#546 id=546 data-nosnippet>546</a>    }
-<a href=#547 id=547 data-nosnippet>547</a>
-<a href=#548 id=548 data-nosnippet>548</a>    <span class="kw">let </span>entry = UnitStates {
-<a href=#549 id=549 data-nosnippet>549</a>        active_state,
-<a href=#550 id=550 data-nosnippet>550</a>        load_state,
-<a href=#551 id=551 data-nosnippet>551</a>        unhealthy: is_unit_unhealthy_for_service(
-<a href=#552 id=552 data-nosnippet>552</a>            active_state,
-<a href=#553 id=553 data-nosnippet>553</a>            load_state,
-<a href=#554 id=554 data-nosnippet>554</a>            is_oneshot_service,
-<a href=#555 id=555 data-nosnippet>555</a>            config.ignore_inactive_oneshot_services,
-<a href=#556 id=556 data-nosnippet>556</a>        ),
-<a href=#557 id=557 data-nosnippet>557</a>        time_in_state_usecs,
-<a href=#558 id=558 data-nosnippet>558</a>    };
-<a href=#559 id=559 data-nosnippet>559</a>    <span class="prelude-val">Ok</span>((did_dbus_fetch, <span class="prelude-val">Some</span>(entry)))
-<a href=#560 id=560 data-nosnippet>560</a>}
-<a href=#561 id=561 data-nosnippet>561</a>
-<a href=#562 id=562 data-nosnippet>562</a><span class="attr">#[tracing::instrument(level = <span class="string">"debug"</span>, skip(connection))]
-<a href=#563 id=563 data-nosnippet>563</a></span><span class="kw">async fn </span>is_oneshot_service_unit(
-<a href=#564 id=564 data-nosnippet>564</a>    connection: <span class="kw-2">&amp;</span>zbus::Connection,
-<a href=#565 id=565 data-nosnippet>565</a>    unit: <span class="kw-2">&amp;</span>ListedUnit,
-<a href=#566 id=566 data-nosnippet>566</a>) -&gt; <span class="prelude-ty">Result</span>&lt;bool, MonitordUnitsError&gt; {
-<a href=#567 id=567 data-nosnippet>567</a>    is_oneshot_service_at_path(connection, <span class="kw-2">&amp;</span>unit.unit_object_path).<span class="kw">await
-<a href=#568 id=568 data-nosnippet>568</a></span>}
-<a href=#569 id=569 data-nosnippet>569</a>
-<a href=#570 id=570 data-nosnippet>570</a><span class="doccomment">/// Check whether a service unit is `Type=oneshot` via its D-Bus object path.
-<a href=#571 id=571 data-nosnippet>571</a></span><span class="kw">async fn </span>is_oneshot_service_at_path(
-<a href=#572 id=572 data-nosnippet>572</a>    connection: <span class="kw-2">&amp;</span>zbus::Connection,
-<a href=#573 id=573 data-nosnippet>573</a>    object_path: <span class="kw-2">&amp;</span>OwnedObjectPath,
-<a href=#574 id=574 data-nosnippet>574</a>) -&gt; <span class="prelude-ty">Result</span>&lt;bool, MonitordUnitsError&gt; {
-<a href=#575 id=575 data-nosnippet>575</a>    <span class="kw">let </span>sp = <span class="kw">crate</span>::dbus::zbus_service::ServiceProxy::builder(connection)
-<a href=#576 id=576 data-nosnippet>576</a>        .cache_properties(zbus::proxy::CacheProperties::No)
-<a href=#577 id=577 data-nosnippet>577</a>        .path(ObjectPath::from(object_path.clone()))
-<a href=#578 id=578 data-nosnippet>578</a>        .build()
-<a href=#579 id=579 data-nosnippet>579</a>        .<span class="kw">await</span><span class="question-mark">?</span>;
-<a href=#580 id=580 data-nosnippet>580</a>    <span class="prelude-val">Ok</span>(sp.type_().<span class="kw">await</span><span class="question-mark">? </span>== <span class="string">"oneshot"</span>)
-<a href=#581 id=581 data-nosnippet>581</a>}
-<a href=#582 id=582 data-nosnippet>582</a>
-<a href=#583 id=583 data-nosnippet>583</a><span class="doccomment">/// Parse a unit and add to overall counts of state, type etc.
-<a href=#584 id=584 data-nosnippet>584</a></span><span class="kw">fn </span>parse_unit(stats: <span class="kw-2">&amp;mut </span>SystemdUnitStats, unit: <span class="kw-2">&amp;</span>ListedUnit) {
-<a href=#585 id=585 data-nosnippet>585</a>    <span class="comment">// Count unit type
-<a href=#586 id=586 data-nosnippet>586</a>    </span><span class="kw">match </span>unit.name.rsplit(<span class="string">'.'</span>).next() {
-<a href=#587 id=587 data-nosnippet>587</a>        <span class="prelude-val">Some</span>(<span class="string">"automount"</span>) =&gt; stats.automount_units += <span class="number">1</span>,
-<a href=#588 id=588 data-nosnippet>588</a>        <span class="prelude-val">Some</span>(<span class="string">"device"</span>) =&gt; stats.device_units += <span class="number">1</span>,
-<a href=#589 id=589 data-nosnippet>589</a>        <span class="prelude-val">Some</span>(<span class="string">"mount"</span>) =&gt; stats.mount_units += <span class="number">1</span>,
-<a href=#590 id=590 data-nosnippet>590</a>        <span class="prelude-val">Some</span>(<span class="string">"path"</span>) =&gt; stats.path_units += <span class="number">1</span>,
-<a href=#591 id=591 data-nosnippet>591</a>        <span class="prelude-val">Some</span>(<span class="string">"scope"</span>) =&gt; stats.scope_units += <span class="number">1</span>,
-<a href=#592 id=592 data-nosnippet>592</a>        <span class="prelude-val">Some</span>(<span class="string">"service"</span>) =&gt; stats.service_units += <span class="number">1</span>,
-<a href=#593 id=593 data-nosnippet>593</a>        <span class="prelude-val">Some</span>(<span class="string">"slice"</span>) =&gt; stats.slice_units += <span class="number">1</span>,
-<a href=#594 id=594 data-nosnippet>594</a>        <span class="prelude-val">Some</span>(<span class="string">"socket"</span>) =&gt; stats.socket_units += <span class="number">1</span>,
-<a href=#595 id=595 data-nosnippet>595</a>        <span class="prelude-val">Some</span>(<span class="string">"target"</span>) =&gt; stats.target_units += <span class="number">1</span>,
-<a href=#596 id=596 data-nosnippet>596</a>        <span class="prelude-val">Some</span>(<span class="string">"timer"</span>) =&gt; stats.timer_units += <span class="number">1</span>,
-<a href=#597 id=597 data-nosnippet>597</a>        unknown =&gt; <span class="macro">debug!</span>(<span class="string">"Found unhandled '{:?}' unit type"</span>, unknown),
-<a href=#598 id=598 data-nosnippet>598</a>    };
-<a href=#599 id=599 data-nosnippet>599</a>    <span class="comment">// Count load state
-<a href=#600 id=600 data-nosnippet>600</a>    </span><span class="kw">match </span>unit.load_state.as_str() {
-<a href=#601 id=601 data-nosnippet>601</a>        <span class="string">"loaded" </span>=&gt; stats.loaded_units += <span class="number">1</span>,
-<a href=#602 id=602 data-nosnippet>602</a>        <span class="string">"masked" </span>=&gt; stats.masked_units += <span class="number">1</span>,
-<a href=#603 id=603 data-nosnippet>603</a>        <span class="string">"not-found" </span>=&gt; stats.not_found_units += <span class="number">1</span>,
-<a href=#604 id=604 data-nosnippet>604</a>        <span class="kw">_ </span>=&gt; <span class="macro">debug!</span>(<span class="string">"{} is not loaded. It's {}"</span>, unit.name, unit.load_state),
-<a href=#605 id=605 data-nosnippet>605</a>    };
-<a href=#606 id=606 data-nosnippet>606</a>    <span class="comment">// Count unit status
-<a href=#607 id=607 data-nosnippet>607</a>    </span><span class="kw">match </span>unit.active_state.as_str() {
-<a href=#608 id=608 data-nosnippet>608</a>        <span class="string">"activating" </span>=&gt; stats.activating_units += <span class="number">1</span>,
-<a href=#609 id=609 data-nosnippet>609</a>        <span class="string">"active" </span>=&gt; stats.active_units += <span class="number">1</span>,
-<a href=#610 id=610 data-nosnippet>610</a>        <span class="string">"failed" </span>=&gt; stats.failed_units += <span class="number">1</span>,
-<a href=#611 id=611 data-nosnippet>611</a>        <span class="string">"inactive" </span>=&gt; stats.inactive_units += <span class="number">1</span>,
-<a href=#612 id=612 data-nosnippet>612</a>        unknown =&gt; <span class="macro">debug!</span>(<span class="string">"Found unhandled '{}' unit state"</span>, unknown),
-<a href=#613 id=613 data-nosnippet>613</a>    };
-<a href=#614 id=614 data-nosnippet>614</a>    <span class="comment">// Count jobs queued
-<a href=#615 id=615 data-nosnippet>615</a>    </span><span class="kw">if </span>unit.job_id != <span class="number">0 </span>{
-<a href=#616 id=616 data-nosnippet>616</a>        stats.jobs_queued += <span class="number">1</span>;
-<a href=#617 id=617 data-nosnippet>617</a>    }
-<a href=#618 id=618 data-nosnippet>618</a>}
-<a href=#619 id=619 data-nosnippet>619</a>
-<a href=#620 id=620 data-nosnippet>620</a><span class="kw">const </span>TRANSIENT_DIR: <span class="kw-2">&amp;</span>str = <span class="string">"/run/systemd/transient"</span>;
-<a href=#621 id=621 data-nosnippet>621</a>
-<a href=#622 id=622 data-nosnippet>622</a><span class="kw">async fn </span>count_unit_files_by_type(path: <span class="kw-2">&amp;</span>str) -&gt; HashMap&lt;String, u64&gt; {
-<a href=#623 id=623 data-nosnippet>623</a>    <span class="kw">let </span><span class="kw-2">mut </span>dir = <span class="kw">match </span>tokio::fs::read_dir(path).<span class="kw">await </span>{
-<a href=#624 id=624 data-nosnippet>624</a>        <span class="prelude-val">Ok</span>(d) =&gt; d,
-<a href=#625 id=625 data-nosnippet>625</a>        <span class="prelude-val">Err</span>(err) =&gt; {
-<a href=#626 id=626 data-nosnippet>626</a>            <span class="macro">debug!</span>(<span class="string">"Unable to read {}: {:?}"</span>, path, err);
-<a href=#627 id=627 data-nosnippet>627</a>            <span class="kw">return </span>HashMap::new();
-<a href=#628 id=628 data-nosnippet>628</a>        }
-<a href=#629 id=629 data-nosnippet>629</a>    };
-<a href=#630 id=630 data-nosnippet>630</a>    <span class="kw">let </span><span class="kw-2">mut </span>counts = HashMap::new();
-<a href=#631 id=631 data-nosnippet>631</a>    <span class="kw">loop </span>{
-<a href=#632 id=632 data-nosnippet>632</a>        <span class="kw">match </span>dir.next_entry().<span class="kw">await </span>{
-<a href=#633 id=633 data-nosnippet>633</a>            <span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>(entry)) =&gt; {
-<a href=#634 id=634 data-nosnippet>634</a>                <span class="kw">let </span>file_type = <span class="kw">match </span>entry.file_type().<span class="kw">await </span>{
-<a href=#635 id=635 data-nosnippet>635</a>                    <span class="prelude-val">Ok</span>(ft) =&gt; ft,
-<a href=#636 id=636 data-nosnippet>636</a>                    <span class="prelude-val">Err</span>(<span class="kw">_</span>) =&gt; <span class="kw">continue</span>,
-<a href=#637 id=637 data-nosnippet>637</a>                };
-<a href=#638 id=638 data-nosnippet>638</a>                <span class="kw">if </span>!file_type.is_file() {
-<a href=#639 id=639 data-nosnippet>639</a>                    <span class="kw">continue</span>;
-<a href=#640 id=640 data-nosnippet>640</a>                }
-<a href=#641 id=641 data-nosnippet>641</a>                <span class="kw">let </span>name = entry.file_name();
-<a href=#642 id=642 data-nosnippet>642</a>                <span class="kw">let </span>unit_type = name
-<a href=#643 id=643 data-nosnippet>643</a>                    .to_str()
-<a href=#644 id=644 data-nosnippet>644</a>                    .and_then(|n| n.rsplit(<span class="string">'.'</span>).next())
-<a href=#645 id=645 data-nosnippet>645</a>                    .unwrap_or(<span class="string">"unknown"</span>);
-<a href=#646 id=646 data-nosnippet>646</a>                <span class="kw-2">*</span>counts.entry(unit_type.to_string()).or_insert(<span class="number">0</span>) += <span class="number">1</span>;
-<a href=#647 id=647 data-nosnippet>647</a>            }
-<a href=#648 id=648 data-nosnippet>648</a>            <span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>) =&gt; <span class="kw">break</span>,
-<a href=#649 id=649 data-nosnippet>649</a>            <span class="prelude-val">Err</span>(err) =&gt; {
-<a href=#650 id=650 data-nosnippet>650</a>                <span class="macro">warn!</span>(<span class="string">"Error reading entry in {}: {:?}"</span>, path, err);
-<a href=#651 id=651 data-nosnippet>651</a>                <span class="kw">continue</span>;
-<a href=#652 id=652 data-nosnippet>652</a>            }
-<a href=#653 id=653 data-nosnippet>653</a>        }
-<a href=#654 id=654 data-nosnippet>654</a>    }
-<a href=#655 id=655 data-nosnippet>655</a>    counts
-<a href=#656 id=656 data-nosnippet>656</a>}
-<a href=#657 id=657 data-nosnippet>657</a>
-<a href=#658 id=658 data-nosnippet>658</a><span class="kw">fn </span>merge_counts(target: <span class="kw-2">&amp;mut </span>HashMap&lt;String, u64&gt;, source: HashMap&lt;String, u64&gt;) {
-<a href=#659 id=659 data-nosnippet>659</a>    <span class="kw">for </span>(unit_type, count) <span class="kw">in </span>source {
-<a href=#660 id=660 data-nosnippet>660</a>        <span class="kw-2">*</span>target.entry(unit_type).or_insert(<span class="number">0</span>) += count;
-<a href=#661 id=661 data-nosnippet>661</a>    }
-<a href=#662 id=662 data-nosnippet>662</a>}
-<a href=#663 id=663 data-nosnippet>663</a>
-<a href=#664 id=664 data-nosnippet>664</a><span class="doccomment">/// Enumerate the per-user systemd transient directories under `{fs_root}/run/user`.
-<a href=#665 id=665 data-nosnippet>665</a></span><span class="kw">async fn </span>enumerate_user_transient_dirs(fs_root: <span class="kw-2">&amp;</span>str) -&gt; Vec&lt;String&gt; {
-<a href=#666 id=666 data-nosnippet>666</a>    <span class="kw">let </span>user_dir = <span class="macro">format!</span>(<span class="string">"{fs_root}/run/user"</span>);
-<a href=#667 id=667 data-nosnippet>667</a>    <span class="kw">match </span>tokio::fs::read_dir(<span class="kw-2">&amp;</span>user_dir).<span class="kw">await </span>{
-<a href=#668 id=668 data-nosnippet>668</a>        <span class="prelude-val">Ok</span>(<span class="kw-2">mut </span>entries) =&gt; {
-<a href=#669 id=669 data-nosnippet>669</a>            <span class="kw">let </span><span class="kw-2">mut </span>dirs = Vec::new();
-<a href=#670 id=670 data-nosnippet>670</a>            <span class="kw">loop </span>{
-<a href=#671 id=671 data-nosnippet>671</a>                <span class="kw">match </span>entries.next_entry().<span class="kw">await </span>{
-<a href=#672 id=672 data-nosnippet>672</a>                    <span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>(entry)) =&gt; {
-<a href=#673 id=673 data-nosnippet>673</a>                        dirs.push(<span class="macro">format!</span>(<span class="string">"{}/systemd/transient"</span>, entry.path().display()));
-<a href=#674 id=674 data-nosnippet>674</a>                    }
-<a href=#675 id=675 data-nosnippet>675</a>                    <span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>) =&gt; <span class="kw">break</span>,
-<a href=#676 id=676 data-nosnippet>676</a>                    <span class="prelude-val">Err</span>(err) =&gt; {
-<a href=#677 id=677 data-nosnippet>677</a>                        <span class="macro">warn!</span>(<span class="string">"Error reading entry in {}: {:?}"</span>, user_dir, err);
-<a href=#678 id=678 data-nosnippet>678</a>                        <span class="kw">continue</span>;
-<a href=#679 id=679 data-nosnippet>679</a>                    }
-<a href=#680 id=680 data-nosnippet>680</a>                }
-<a href=#681 id=681 data-nosnippet>681</a>            }
-<a href=#682 id=682 data-nosnippet>682</a>            dirs
-<a href=#683 id=683 data-nosnippet>683</a>        }
-<a href=#684 id=684 data-nosnippet>684</a>        <span class="prelude-val">Err</span>(err) =&gt; {
-<a href=#685 id=685 data-nosnippet>685</a>            <span class="macro">debug!</span>(<span class="string">"Unable to read {}: {:?}"</span>, user_dir, err);
-<a href=#686 id=686 data-nosnippet>686</a>            Vec::new()
-<a href=#687 id=687 data-nosnippet>687</a>        }
-<a href=#688 id=688 data-nosnippet>688</a>    }
-<a href=#689 id=689 data-nosnippet>689</a>}
-<a href=#690 id=690 data-nosnippet>690</a>
-<a href=#691 id=691 data-nosnippet>691</a><span class="doccomment">/// Collect unit file statistics from the filesystem.
-<a href=#692 id=692 data-nosnippet>692</a>/// `fs_root` is prepended to all paths — empty string for the host,
-<a href=#693 id=693 data-nosnippet>693</a>/// `/proc/&lt;pid&gt;/root` for containers.
-<a href=#694 id=694 data-nosnippet>694</a>///
-<a href=#695 id=695 data-nosnippet>695</a>/// All directory reads are issued in parallel: the three generator directories,
-<a href=#696 id=696 data-nosnippet>696</a>/// the root transient directory, and user-dir enumeration run concurrently in a
-<a href=#697 id=697 data-nosnippet>697</a>/// first batch; per-user transient reads run concurrently in a second batch.
-<a href=#698 id=698 data-nosnippet>698</a></span><span class="kw">pub async fn </span>collect_unit_files_stats(fs_root: <span class="kw-2">&amp;</span>str) -&gt; UnitFilesStats {
-<a href=#699 id=699 data-nosnippet>699</a>    <span class="comment">// Pre-bind formatted paths to extend their lifetime across the join.
-<a href=#700 id=700 data-nosnippet>700</a>    </span><span class="kw">let </span>gen_path = <span class="macro">format!</span>(<span class="string">"{fs_root}/run/systemd/generator"</span>);
-<a href=#701 id=701 data-nosnippet>701</a>    <span class="kw">let </span>gen_early_path = <span class="macro">format!</span>(<span class="string">"{fs_root}/run/systemd/generator.early"</span>);
-<a href=#702 id=702 data-nosnippet>702</a>    <span class="kw">let </span>gen_late_path = <span class="macro">format!</span>(<span class="string">"{fs_root}/run/systemd/generator.late"</span>);
-<a href=#703 id=703 data-nosnippet>703</a>    <span class="kw">let </span>transient_path = <span class="macro">format!</span>(<span class="string">"{fs_root}{TRANSIENT_DIR}"</span>);
-<a href=#704 id=704 data-nosnippet>704</a>
-<a href=#705 id=705 data-nosnippet>705</a>    <span class="comment">// First batch: fixed paths + user dir enumeration all in parallel.
-<a href=#706 id=706 data-nosnippet>706</a>    </span><span class="kw">let </span>(gen, gen_early, gen_late, root_transient, user_dirs) = <span class="macro">tokio::join!</span>(
-<a href=#707 id=707 data-nosnippet>707</a>        count_unit_files_by_type(<span class="kw-2">&amp;</span>gen_path),
-<a href=#708 id=708 data-nosnippet>708</a>        count_unit_files_by_type(<span class="kw-2">&amp;</span>gen_early_path),
-<a href=#709 id=709 data-nosnippet>709</a>        count_unit_files_by_type(<span class="kw-2">&amp;</span>gen_late_path),
-<a href=#710 id=710 data-nosnippet>710</a>        count_unit_files_by_type(<span class="kw-2">&amp;</span>transient_path),
-<a href=#711 id=711 data-nosnippet>711</a>        enumerate_user_transient_dirs(fs_root),
-<a href=#712 id=712 data-nosnippet>712</a>    );
-<a href=#713 id=713 data-nosnippet>713</a>
-<a href=#714 id=714 data-nosnippet>714</a>    <span class="kw">let </span><span class="kw-2">mut </span>root_generated = HashMap::new();
-<a href=#715 id=715 data-nosnippet>715</a>    merge_counts(<span class="kw-2">&amp;mut </span>root_generated, gen);
-<a href=#716 id=716 data-nosnippet>716</a>    merge_counts(<span class="kw-2">&amp;mut </span>root_generated, gen_early);
-<a href=#717 id=717 data-nosnippet>717</a>    merge_counts(<span class="kw-2">&amp;mut </span>root_generated, gen_late);
-<a href=#718 id=718 data-nosnippet>718</a>
-<a href=#719 id=719 data-nosnippet>719</a>    <span class="comment">// Second batch: read every user transient directory in parallel.
-<a href=#720 id=720 data-nosnippet>720</a>    </span><span class="kw">let </span>user_transient_counts =
-<a href=#721 id=721 data-nosnippet>721</a>        futures_util::future::join_all(user_dirs.iter().map(|d| count_unit_files_by_type(d))).<span class="kw">await</span>;
+<a href=#498 id=498 data-nosnippet>498</a><span class="kw">fn </span>unit_state(unit: <span class="kw-2">&amp;</span>ListedUnit) -&gt; (SystemdUnitActiveState, SystemdUnitLoadState) {
+<a href=#499 id=499 data-nosnippet>499</a>    (
+<a href=#500 id=500 data-nosnippet>500</a>        SystemdUnitActiveState::from_str(<span class="kw-2">&amp;</span>unit.active_state)
+<a href=#501 id=501 data-nosnippet>501</a>            .unwrap_or(SystemdUnitActiveState::unknown),
+<a href=#502 id=502 data-nosnippet>502</a>        SystemdUnitLoadState::from_str(<span class="kw-2">&amp;</span>unit.load_state.replace(<span class="string">'-'</span>, <span class="string">"_"</span>))
+<a href=#503 id=503 data-nosnippet>503</a>            .unwrap_or(SystemdUnitLoadState::unknown),
+<a href=#504 id=504 data-nosnippet>504</a>    )
+<a href=#505 id=505 data-nosnippet>505</a>}
+<a href=#506 id=506 data-nosnippet>506</a>
+<a href=#507 id=507 data-nosnippet>507</a><span class="doccomment">/// Parse state of a unit into a `UnitStates` entry for the caller to merge.
+<a href=#508 id=508 data-nosnippet>508</a>///
+<a href=#509 id=509 data-nosnippet>509</a>/// Returns `(did_dbus_fetch, entry)`: `did_dbus_fetch` is true when an actual
+<a href=#510 id=510 data-nosnippet>510</a>/// time-in-state D-Bus fetch was performed, so callers can keep
+<a href=#511 id=511 data-nosnippet>511</a>/// `state_dbus_fetches` honest. Allowlist/blocklist short-circuits return
+<a href=#512 id=512 data-nosnippet>512</a>/// `(false, None)` — the unit is simply not tracked in `unit_states`.
+<a href=#513 id=513 data-nosnippet>513</a>///
+<a href=#514 id=514 data-nosnippet>514</a>/// Has no span of its own: only the fetches it makes are worth one.
+<a href=#515 id=515 data-nosnippet>515</a></span><span class="kw">pub async fn </span>parse_state(
+<a href=#516 id=516 data-nosnippet>516</a>    unit: <span class="kw-2">&amp;</span>ListedUnit,
+<a href=#517 id=517 data-nosnippet>517</a>    config: <span class="kw-2">&amp;</span><span class="kw">crate</span>::config::UnitsConfig,
+<a href=#518 id=518 data-nosnippet>518</a>    connection: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>zbus::Connection&gt;,
+<a href=#519 id=519 data-nosnippet>519</a>) -&gt; <span class="prelude-ty">Result</span>&lt;(bool, <span class="prelude-ty">Option</span>&lt;UnitStates&gt;), MonitordUnitsError&gt; {
+<a href=#520 id=520 data-nosnippet>520</a>    <span class="kw">if </span>!name_is_wanted(
+<a href=#521 id=521 data-nosnippet>521</a>        <span class="kw-2">&amp;</span>unit.name,
+<a href=#522 id=522 data-nosnippet>522</a>        <span class="kw-2">&amp;</span>config.state_stats_allowlist,
+<a href=#523 id=523 data-nosnippet>523</a>        <span class="kw-2">&amp;</span>config.state_stats_blocklist,
+<a href=#524 id=524 data-nosnippet>524</a>    ) {
+<a href=#525 id=525 data-nosnippet>525</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>((<span class="bool-val">false</span>, <span class="prelude-val">None</span>));
+<a href=#526 id=526 data-nosnippet>526</a>    }
+<a href=#527 id=527 data-nosnippet>527</a>    <span class="kw">let </span>(active_state, load_state) = unit_state(unit);
+<a href=#528 id=528 data-nosnippet>528</a>    <span class="kw">let </span><span class="kw-2">mut </span>is_oneshot_service = <span class="bool-val">false</span>;
+<a href=#529 id=529 data-nosnippet>529</a>    <span class="kw">if </span>needs_oneshot_check(unit, active_state, load_state, config) {
+<a href=#530 id=530 data-nosnippet>530</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(conn) = connection {
+<a href=#531 id=531 data-nosnippet>531</a>            <span class="kw">match </span>is_oneshot_service_unit(conn, unit).<span class="kw">await </span>{
+<a href=#532 id=532 data-nosnippet>532</a>                <span class="prelude-val">Ok</span>(is_oneshot) =&gt; is_oneshot_service = is_oneshot,
+<a href=#533 id=533 data-nosnippet>533</a>                <span class="prelude-val">Err</span>(err) =&gt; <span class="macro">warn!</span>(
+<a href=#534 id=534 data-nosnippet>534</a>                    <span class="string">"Unable to get Service.Type for {} (assuming not oneshot): {:?}"</span>,
+<a href=#535 id=535 data-nosnippet>535</a>                    <span class="kw-2">&amp;</span>unit.name, err
+<a href=#536 id=536 data-nosnippet>536</a>                ),
+<a href=#537 id=537 data-nosnippet>537</a>            }
+<a href=#538 id=538 data-nosnippet>538</a>        }
+<a href=#539 id=539 data-nosnippet>539</a>    }
+<a href=#540 id=540 data-nosnippet>540</a>
+<a href=#541 id=541 data-nosnippet>541</a>    <span class="comment">// Get the state_change_timestamp to determine time in usecs we've been in current state
+<a href=#542 id=542 data-nosnippet>542</a>    </span><span class="kw">let </span><span class="kw-2">mut </span>time_in_state_usecs: <span class="prelude-ty">Option</span>&lt;u64&gt; = <span class="prelude-val">None</span>;
+<a href=#543 id=543 data-nosnippet>543</a>    <span class="kw">let </span><span class="kw-2">mut </span>did_dbus_fetch = <span class="bool-val">false</span>;
+<a href=#544 id=544 data-nosnippet>544</a>    <span class="kw">if </span>config.state_stats_time_in_state {
+<a href=#545 id=545 data-nosnippet>545</a>        time_in_state_usecs = get_time_in_state(connection, unit).<span class="kw">await</span><span class="question-mark">?</span>;
+<a href=#546 id=546 data-nosnippet>546</a>        <span class="comment">// get_time_in_state only issues a D-Bus call when connection is Some;
+<a href=#547 id=547 data-nosnippet>547</a>        // the None path logs an error and returns Ok(None) without calling out.
+<a href=#548 id=548 data-nosnippet>548</a>        </span>did_dbus_fetch = connection.is_some();
+<a href=#549 id=549 data-nosnippet>549</a>    }
+<a href=#550 id=550 data-nosnippet>550</a>
+<a href=#551 id=551 data-nosnippet>551</a>    <span class="kw">let </span>entry = UnitStates {
+<a href=#552 id=552 data-nosnippet>552</a>        active_state,
+<a href=#553 id=553 data-nosnippet>553</a>        load_state,
+<a href=#554 id=554 data-nosnippet>554</a>        unhealthy: is_unit_unhealthy_for_service(
+<a href=#555 id=555 data-nosnippet>555</a>            active_state,
+<a href=#556 id=556 data-nosnippet>556</a>            load_state,
+<a href=#557 id=557 data-nosnippet>557</a>            is_oneshot_service,
+<a href=#558 id=558 data-nosnippet>558</a>            config.ignore_inactive_oneshot_services,
+<a href=#559 id=559 data-nosnippet>559</a>        ),
+<a href=#560 id=560 data-nosnippet>560</a>        time_in_state_usecs,
+<a href=#561 id=561 data-nosnippet>561</a>    };
+<a href=#562 id=562 data-nosnippet>562</a>    <span class="prelude-val">Ok</span>((did_dbus_fetch, <span class="prelude-val">Some</span>(entry)))
+<a href=#563 id=563 data-nosnippet>563</a>}
+<a href=#564 id=564 data-nosnippet>564</a>
+<a href=#565 id=565 data-nosnippet>565</a><span class="attr">#[tracing::instrument(level = <span class="string">"debug"</span>, skip(connection))]
+<a href=#566 id=566 data-nosnippet>566</a></span><span class="kw">async fn </span>is_oneshot_service_unit(
+<a href=#567 id=567 data-nosnippet>567</a>    connection: <span class="kw-2">&amp;</span>zbus::Connection,
+<a href=#568 id=568 data-nosnippet>568</a>    unit: <span class="kw-2">&amp;</span>ListedUnit,
+<a href=#569 id=569 data-nosnippet>569</a>) -&gt; <span class="prelude-ty">Result</span>&lt;bool, MonitordUnitsError&gt; {
+<a href=#570 id=570 data-nosnippet>570</a>    is_oneshot_service_at_path(connection, <span class="kw-2">&amp;</span>unit.unit_object_path).<span class="kw">await
+<a href=#571 id=571 data-nosnippet>571</a></span>}
+<a href=#572 id=572 data-nosnippet>572</a>
+<a href=#573 id=573 data-nosnippet>573</a><span class="doccomment">/// Check whether a service unit is `Type=oneshot` via its D-Bus object path.
+<a href=#574 id=574 data-nosnippet>574</a></span><span class="kw">async fn </span>is_oneshot_service_at_path(
+<a href=#575 id=575 data-nosnippet>575</a>    connection: <span class="kw-2">&amp;</span>zbus::Connection,
+<a href=#576 id=576 data-nosnippet>576</a>    object_path: <span class="kw-2">&amp;</span>OwnedObjectPath,
+<a href=#577 id=577 data-nosnippet>577</a>) -&gt; <span class="prelude-ty">Result</span>&lt;bool, MonitordUnitsError&gt; {
+<a href=#578 id=578 data-nosnippet>578</a>    <span class="kw">let </span>sp = <span class="kw">crate</span>::dbus::zbus_service::ServiceProxy::builder(connection)
+<a href=#579 id=579 data-nosnippet>579</a>        .cache_properties(zbus::proxy::CacheProperties::No)
+<a href=#580 id=580 data-nosnippet>580</a>        .path(ObjectPath::from(object_path.clone()))
+<a href=#581 id=581 data-nosnippet>581</a>        .build()
+<a href=#582 id=582 data-nosnippet>582</a>        .<span class="kw">await</span><span class="question-mark">?</span>;
+<a href=#583 id=583 data-nosnippet>583</a>    <span class="prelude-val">Ok</span>(sp.type_().<span class="kw">await</span><span class="question-mark">? </span>== <span class="string">"oneshot"</span>)
+<a href=#584 id=584 data-nosnippet>584</a>}
+<a href=#585 id=585 data-nosnippet>585</a>
+<a href=#586 id=586 data-nosnippet>586</a><span class="doccomment">/// Parse a unit and add to overall counts of state, type etc.
+<a href=#587 id=587 data-nosnippet>587</a></span><span class="kw">fn </span>parse_unit(stats: <span class="kw-2">&amp;mut </span>SystemdUnitStats, unit: <span class="kw-2">&amp;</span>ListedUnit) {
+<a href=#588 id=588 data-nosnippet>588</a>    <span class="comment">// Count unit type
+<a href=#589 id=589 data-nosnippet>589</a>    </span><span class="kw">match </span>unit.name.rsplit(<span class="string">'.'</span>).next() {
+<a href=#590 id=590 data-nosnippet>590</a>        <span class="prelude-val">Some</span>(<span class="string">"automount"</span>) =&gt; stats.automount_units += <span class="number">1</span>,
+<a href=#591 id=591 data-nosnippet>591</a>        <span class="prelude-val">Some</span>(<span class="string">"device"</span>) =&gt; stats.device_units += <span class="number">1</span>,
+<a href=#592 id=592 data-nosnippet>592</a>        <span class="prelude-val">Some</span>(<span class="string">"mount"</span>) =&gt; stats.mount_units += <span class="number">1</span>,
+<a href=#593 id=593 data-nosnippet>593</a>        <span class="prelude-val">Some</span>(<span class="string">"path"</span>) =&gt; stats.path_units += <span class="number">1</span>,
+<a href=#594 id=594 data-nosnippet>594</a>        <span class="prelude-val">Some</span>(<span class="string">"scope"</span>) =&gt; stats.scope_units += <span class="number">1</span>,
+<a href=#595 id=595 data-nosnippet>595</a>        <span class="prelude-val">Some</span>(<span class="string">"service"</span>) =&gt; stats.service_units += <span class="number">1</span>,
+<a href=#596 id=596 data-nosnippet>596</a>        <span class="prelude-val">Some</span>(<span class="string">"slice"</span>) =&gt; stats.slice_units += <span class="number">1</span>,
+<a href=#597 id=597 data-nosnippet>597</a>        <span class="prelude-val">Some</span>(<span class="string">"socket"</span>) =&gt; stats.socket_units += <span class="number">1</span>,
+<a href=#598 id=598 data-nosnippet>598</a>        <span class="prelude-val">Some</span>(<span class="string">"target"</span>) =&gt; stats.target_units += <span class="number">1</span>,
+<a href=#599 id=599 data-nosnippet>599</a>        <span class="prelude-val">Some</span>(<span class="string">"timer"</span>) =&gt; stats.timer_units += <span class="number">1</span>,
+<a href=#600 id=600 data-nosnippet>600</a>        unknown =&gt; <span class="macro">debug!</span>(<span class="string">"Found unhandled '{:?}' unit type"</span>, unknown),
+<a href=#601 id=601 data-nosnippet>601</a>    };
+<a href=#602 id=602 data-nosnippet>602</a>    <span class="comment">// Count load state
+<a href=#603 id=603 data-nosnippet>603</a>    </span><span class="kw">match </span>unit.load_state.as_str() {
+<a href=#604 id=604 data-nosnippet>604</a>        <span class="string">"loaded" </span>=&gt; stats.loaded_units += <span class="number">1</span>,
+<a href=#605 id=605 data-nosnippet>605</a>        <span class="string">"masked" </span>=&gt; stats.masked_units += <span class="number">1</span>,
+<a href=#606 id=606 data-nosnippet>606</a>        <span class="string">"not-found" </span>=&gt; stats.not_found_units += <span class="number">1</span>,
+<a href=#607 id=607 data-nosnippet>607</a>        <span class="kw">_ </span>=&gt; <span class="macro">debug!</span>(<span class="string">"{} is not loaded. It's {}"</span>, unit.name, unit.load_state),
+<a href=#608 id=608 data-nosnippet>608</a>    };
+<a href=#609 id=609 data-nosnippet>609</a>    <span class="comment">// Count unit status
+<a href=#610 id=610 data-nosnippet>610</a>    </span><span class="kw">match </span>unit.active_state.as_str() {
+<a href=#611 id=611 data-nosnippet>611</a>        <span class="string">"activating" </span>=&gt; stats.activating_units += <span class="number">1</span>,
+<a href=#612 id=612 data-nosnippet>612</a>        <span class="string">"active" </span>=&gt; stats.active_units += <span class="number">1</span>,
+<a href=#613 id=613 data-nosnippet>613</a>        <span class="string">"failed" </span>=&gt; stats.failed_units += <span class="number">1</span>,
+<a href=#614 id=614 data-nosnippet>614</a>        <span class="string">"inactive" </span>=&gt; stats.inactive_units += <span class="number">1</span>,
+<a href=#615 id=615 data-nosnippet>615</a>        unknown =&gt; <span class="macro">debug!</span>(<span class="string">"Found unhandled '{}' unit state"</span>, unknown),
+<a href=#616 id=616 data-nosnippet>616</a>    };
+<a href=#617 id=617 data-nosnippet>617</a>    <span class="comment">// Count jobs queued
+<a href=#618 id=618 data-nosnippet>618</a>    </span><span class="kw">if </span>unit.job_id != <span class="number">0 </span>{
+<a href=#619 id=619 data-nosnippet>619</a>        stats.jobs_queued += <span class="number">1</span>;
+<a href=#620 id=620 data-nosnippet>620</a>    }
+<a href=#621 id=621 data-nosnippet>621</a>}
+<a href=#622 id=622 data-nosnippet>622</a>
+<a href=#623 id=623 data-nosnippet>623</a><span class="kw">const </span>TRANSIENT_DIR: <span class="kw-2">&amp;</span>str = <span class="string">"/run/systemd/transient"</span>;
+<a href=#624 id=624 data-nosnippet>624</a>
+<a href=#625 id=625 data-nosnippet>625</a><span class="kw">async fn </span>count_unit_files_by_type(path: <span class="kw-2">&amp;</span>str) -&gt; HashMap&lt;String, u64&gt; {
+<a href=#626 id=626 data-nosnippet>626</a>    <span class="kw">let </span><span class="kw-2">mut </span>dir = <span class="kw">match </span>tokio::fs::read_dir(path).<span class="kw">await </span>{
+<a href=#627 id=627 data-nosnippet>627</a>        <span class="prelude-val">Ok</span>(d) =&gt; d,
+<a href=#628 id=628 data-nosnippet>628</a>        <span class="prelude-val">Err</span>(err) =&gt; {
+<a href=#629 id=629 data-nosnippet>629</a>            <span class="macro">debug!</span>(<span class="string">"Unable to read {}: {:?}"</span>, path, err);
+<a href=#630 id=630 data-nosnippet>630</a>            <span class="kw">return </span>HashMap::new();
+<a href=#631 id=631 data-nosnippet>631</a>        }
+<a href=#632 id=632 data-nosnippet>632</a>    };
+<a href=#633 id=633 data-nosnippet>633</a>    <span class="kw">let </span><span class="kw-2">mut </span>counts = HashMap::new();
+<a href=#634 id=634 data-nosnippet>634</a>    <span class="kw">loop </span>{
+<a href=#635 id=635 data-nosnippet>635</a>        <span class="kw">match </span>dir.next_entry().<span class="kw">await </span>{
+<a href=#636 id=636 data-nosnippet>636</a>            <span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>(entry)) =&gt; {
+<a href=#637 id=637 data-nosnippet>637</a>                <span class="kw">let </span>file_type = <span class="kw">match </span>entry.file_type().<span class="kw">await </span>{
+<a href=#638 id=638 data-nosnippet>638</a>                    <span class="prelude-val">Ok</span>(ft) =&gt; ft,
+<a href=#639 id=639 data-nosnippet>639</a>                    <span class="prelude-val">Err</span>(<span class="kw">_</span>) =&gt; <span class="kw">continue</span>,
+<a href=#640 id=640 data-nosnippet>640</a>                };
+<a href=#641 id=641 data-nosnippet>641</a>                <span class="kw">if </span>!file_type.is_file() {
+<a href=#642 id=642 data-nosnippet>642</a>                    <span class="kw">continue</span>;
+<a href=#643 id=643 data-nosnippet>643</a>                }
+<a href=#644 id=644 data-nosnippet>644</a>                <span class="kw">let </span>name = entry.file_name();
+<a href=#645 id=645 data-nosnippet>645</a>                <span class="kw">let </span>unit_type = name
+<a href=#646 id=646 data-nosnippet>646</a>                    .to_str()
+<a href=#647 id=647 data-nosnippet>647</a>                    .and_then(|n| n.rsplit(<span class="string">'.'</span>).next())
+<a href=#648 id=648 data-nosnippet>648</a>                    .unwrap_or(<span class="string">"unknown"</span>);
+<a href=#649 id=649 data-nosnippet>649</a>                <span class="kw-2">*</span>counts.entry(unit_type.to_string()).or_insert(<span class="number">0</span>) += <span class="number">1</span>;
+<a href=#650 id=650 data-nosnippet>650</a>            }
+<a href=#651 id=651 data-nosnippet>651</a>            <span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>) =&gt; <span class="kw">break</span>,
+<a href=#652 id=652 data-nosnippet>652</a>            <span class="prelude-val">Err</span>(err) =&gt; {
+<a href=#653 id=653 data-nosnippet>653</a>                <span class="macro">warn!</span>(<span class="string">"Error reading entry in {}: {:?}"</span>, path, err);
+<a href=#654 id=654 data-nosnippet>654</a>                <span class="kw">continue</span>;
+<a href=#655 id=655 data-nosnippet>655</a>            }
+<a href=#656 id=656 data-nosnippet>656</a>        }
+<a href=#657 id=657 data-nosnippet>657</a>    }
+<a href=#658 id=658 data-nosnippet>658</a>    counts
+<a href=#659 id=659 data-nosnippet>659</a>}
+<a href=#660 id=660 data-nosnippet>660</a>
+<a href=#661 id=661 data-nosnippet>661</a><span class="kw">fn </span>merge_counts(target: <span class="kw-2">&amp;mut </span>HashMap&lt;String, u64&gt;, source: HashMap&lt;String, u64&gt;) {
+<a href=#662 id=662 data-nosnippet>662</a>    <span class="kw">for </span>(unit_type, count) <span class="kw">in </span>source {
+<a href=#663 id=663 data-nosnippet>663</a>        <span class="kw-2">*</span>target.entry(unit_type).or_insert(<span class="number">0</span>) += count;
+<a href=#664 id=664 data-nosnippet>664</a>    }
+<a href=#665 id=665 data-nosnippet>665</a>}
+<a href=#666 id=666 data-nosnippet>666</a>
+<a href=#667 id=667 data-nosnippet>667</a><span class="doccomment">/// Enumerate the per-user systemd transient directories under `{fs_root}/run/user`.
+<a href=#668 id=668 data-nosnippet>668</a></span><span class="kw">async fn </span>enumerate_user_transient_dirs(fs_root: <span class="kw-2">&amp;</span>str) -&gt; Vec&lt;String&gt; {
+<a href=#669 id=669 data-nosnippet>669</a>    <span class="kw">let </span>user_dir = <span class="macro">format!</span>(<span class="string">"{fs_root}/run/user"</span>);
+<a href=#670 id=670 data-nosnippet>670</a>    <span class="kw">match </span>tokio::fs::read_dir(<span class="kw-2">&amp;</span>user_dir).<span class="kw">await </span>{
+<a href=#671 id=671 data-nosnippet>671</a>        <span class="prelude-val">Ok</span>(<span class="kw-2">mut </span>entries) =&gt; {
+<a href=#672 id=672 data-nosnippet>672</a>            <span class="kw">let </span><span class="kw-2">mut </span>dirs = Vec::new();
+<a href=#673 id=673 data-nosnippet>673</a>            <span class="kw">loop </span>{
+<a href=#674 id=674 data-nosnippet>674</a>                <span class="kw">match </span>entries.next_entry().<span class="kw">await </span>{
+<a href=#675 id=675 data-nosnippet>675</a>                    <span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>(entry)) =&gt; {
+<a href=#676 id=676 data-nosnippet>676</a>                        dirs.push(<span class="macro">format!</span>(<span class="string">"{}/systemd/transient"</span>, entry.path().display()));
+<a href=#677 id=677 data-nosnippet>677</a>                    }
+<a href=#678 id=678 data-nosnippet>678</a>                    <span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>) =&gt; <span class="kw">break</span>,
+<a href=#679 id=679 data-nosnippet>679</a>                    <span class="prelude-val">Err</span>(err) =&gt; {
+<a href=#680 id=680 data-nosnippet>680</a>                        <span class="macro">warn!</span>(<span class="string">"Error reading entry in {}: {:?}"</span>, user_dir, err);
+<a href=#681 id=681 data-nosnippet>681</a>                        <span class="kw">continue</span>;
+<a href=#682 id=682 data-nosnippet>682</a>                    }
+<a href=#683 id=683 data-nosnippet>683</a>                }
+<a href=#684 id=684 data-nosnippet>684</a>            }
+<a href=#685 id=685 data-nosnippet>685</a>            dirs
+<a href=#686 id=686 data-nosnippet>686</a>        }
+<a href=#687 id=687 data-nosnippet>687</a>        <span class="prelude-val">Err</span>(err) =&gt; {
+<a href=#688 id=688 data-nosnippet>688</a>            <span class="macro">debug!</span>(<span class="string">"Unable to read {}: {:?}"</span>, user_dir, err);
+<a href=#689 id=689 data-nosnippet>689</a>            Vec::new()
+<a href=#690 id=690 data-nosnippet>690</a>        }
+<a href=#691 id=691 data-nosnippet>691</a>    }
+<a href=#692 id=692 data-nosnippet>692</a>}
+<a href=#693 id=693 data-nosnippet>693</a>
+<a href=#694 id=694 data-nosnippet>694</a><span class="doccomment">/// Collect unit file statistics from the filesystem.
+<a href=#695 id=695 data-nosnippet>695</a>/// `fs_root` is prepended to all paths — empty string for the host,
+<a href=#696 id=696 data-nosnippet>696</a>/// `/proc/&lt;pid&gt;/root` for containers.
+<a href=#697 id=697 data-nosnippet>697</a>///
+<a href=#698 id=698 data-nosnippet>698</a>/// All directory reads are issued in parallel: the three generator directories,
+<a href=#699 id=699 data-nosnippet>699</a>/// the root transient directory, and user-dir enumeration run concurrently in a
+<a href=#700 id=700 data-nosnippet>700</a>/// first batch; per-user transient reads run concurrently in a second batch.
+<a href=#701 id=701 data-nosnippet>701</a></span><span class="attr">#[tracing::instrument(level = <span class="string">"debug"</span>, name = <span class="string">"unit_files"</span>)]
+<a href=#702 id=702 data-nosnippet>702</a></span><span class="kw">pub async fn </span>collect_unit_files_stats(fs_root: <span class="kw-2">&amp;</span>str) -&gt; UnitFilesStats {
+<a href=#703 id=703 data-nosnippet>703</a>    <span class="comment">// Pre-bind formatted paths to extend their lifetime across the join.
+<a href=#704 id=704 data-nosnippet>704</a>    </span><span class="kw">let </span>gen_path = <span class="macro">format!</span>(<span class="string">"{fs_root}/run/systemd/generator"</span>);
+<a href=#705 id=705 data-nosnippet>705</a>    <span class="kw">let </span>gen_early_path = <span class="macro">format!</span>(<span class="string">"{fs_root}/run/systemd/generator.early"</span>);
+<a href=#706 id=706 data-nosnippet>706</a>    <span class="kw">let </span>gen_late_path = <span class="macro">format!</span>(<span class="string">"{fs_root}/run/systemd/generator.late"</span>);
+<a href=#707 id=707 data-nosnippet>707</a>    <span class="kw">let </span>transient_path = <span class="macro">format!</span>(<span class="string">"{fs_root}{TRANSIENT_DIR}"</span>);
+<a href=#708 id=708 data-nosnippet>708</a>
+<a href=#709 id=709 data-nosnippet>709</a>    <span class="comment">// First batch: fixed paths + user dir enumeration all in parallel.
+<a href=#710 id=710 data-nosnippet>710</a>    </span><span class="kw">let </span>(gen, gen_early, gen_late, root_transient, user_dirs) = <span class="macro">tokio::join!</span>(
+<a href=#711 id=711 data-nosnippet>711</a>        count_unit_files_by_type(<span class="kw-2">&amp;</span>gen_path),
+<a href=#712 id=712 data-nosnippet>712</a>        count_unit_files_by_type(<span class="kw-2">&amp;</span>gen_early_path),
+<a href=#713 id=713 data-nosnippet>713</a>        count_unit_files_by_type(<span class="kw-2">&amp;</span>gen_late_path),
+<a href=#714 id=714 data-nosnippet>714</a>        count_unit_files_by_type(<span class="kw-2">&amp;</span>transient_path),
+<a href=#715 id=715 data-nosnippet>715</a>        enumerate_user_transient_dirs(fs_root),
+<a href=#716 id=716 data-nosnippet>716</a>    );
+<a href=#717 id=717 data-nosnippet>717</a>
+<a href=#718 id=718 data-nosnippet>718</a>    <span class="kw">let </span><span class="kw-2">mut </span>root_generated = HashMap::new();
+<a href=#719 id=719 data-nosnippet>719</a>    merge_counts(<span class="kw-2">&amp;mut </span>root_generated, gen);
+<a href=#720 id=720 data-nosnippet>720</a>    merge_counts(<span class="kw-2">&amp;mut </span>root_generated, gen_early);
+<a href=#721 id=721 data-nosnippet>721</a>    merge_counts(<span class="kw-2">&amp;mut </span>root_generated, gen_late);
 <a href=#722 id=722 data-nosnippet>722</a>
-<a href=#723 id=723 data-nosnippet>723</a>    <span class="kw">let </span><span class="kw-2">mut </span>user_transient = HashMap::new();
-<a href=#724 id=724 data-nosnippet>724</a>    <span class="kw">for </span>counts <span class="kw">in </span>user_transient_counts {
-<a href=#725 id=725 data-nosnippet>725</a>        merge_counts(<span class="kw-2">&amp;mut </span>user_transient, counts);
-<a href=#726 id=726 data-nosnippet>726</a>    }
-<a href=#727 id=727 data-nosnippet>727</a>
-<a href=#728 id=728 data-nosnippet>728</a>    UnitFilesStats {
-<a href=#729 id=729 data-nosnippet>729</a>        root: UnitFilesScope {
-<a href=#730 id=730 data-nosnippet>730</a>            generated: root_generated,
-<a href=#731 id=731 data-nosnippet>731</a>            transient: root_transient,
-<a href=#732 id=732 data-nosnippet>732</a>        },
-<a href=#733 id=733 data-nosnippet>733</a>        user: UnitFilesScope {
-<a href=#734 id=734 data-nosnippet>734</a>            generated: HashMap::new(),
-<a href=#735 id=735 data-nosnippet>735</a>            transient: user_transient,
+<a href=#723 id=723 data-nosnippet>723</a>    <span class="comment">// Second batch: read every user transient directory in parallel.
+<a href=#724 id=724 data-nosnippet>724</a>    </span><span class="kw">let </span>user_transient_counts =
+<a href=#725 id=725 data-nosnippet>725</a>        futures_util::future::join_all(user_dirs.iter().map(|d| count_unit_files_by_type(d))).<span class="kw">await</span>;
+<a href=#726 id=726 data-nosnippet>726</a>
+<a href=#727 id=727 data-nosnippet>727</a>    <span class="kw">let </span><span class="kw-2">mut </span>user_transient = HashMap::new();
+<a href=#728 id=728 data-nosnippet>728</a>    <span class="kw">for </span>counts <span class="kw">in </span>user_transient_counts {
+<a href=#729 id=729 data-nosnippet>729</a>        merge_counts(<span class="kw-2">&amp;mut </span>user_transient, counts);
+<a href=#730 id=730 data-nosnippet>730</a>    }
+<a href=#731 id=731 data-nosnippet>731</a>
+<a href=#732 id=732 data-nosnippet>732</a>    UnitFilesStats {
+<a href=#733 id=733 data-nosnippet>733</a>        root: UnitFilesScope {
+<a href=#734 id=734 data-nosnippet>734</a>            generated: root_generated,
+<a href=#735 id=735 data-nosnippet>735</a>            transient: root_transient,
 <a href=#736 id=736 data-nosnippet>736</a>        },
-<a href=#737 id=737 data-nosnippet>737</a>    }
-<a href=#738 id=738 data-nosnippet>738</a>}
-<a href=#739 id=739 data-nosnippet>739</a>
-<a href=#740 id=740 data-nosnippet>740</a><span class="doccomment">/// Owned result of one unit's concurrent D-Bus work, merged into `SystemdUnitStats`
-<a href=#741 id=741 data-nosnippet>741</a>/// by the caller once the spawned task completes. Keeping this owned (rather than
-<a href=#742 id=742 data-nosnippet>742</a>/// mutating `SystemdUnitStats` from multiple concurrent tasks) avoids needing a
-<a href=#743 id=743 data-nosnippet>743</a>/// `Mutex`/`RwLock` around it.
-<a href=#744 id=744 data-nosnippet>744</a></span><span class="attr">#[derive(Default)]
-<a href=#745 id=745 data-nosnippet>745</a></span><span class="kw">struct </span>PerUnitOutcome {
-<a href=#746 id=746 data-nosnippet>746</a>    unit_name: String,
-<a href=#747 id=747 data-nosnippet>747</a>    unit_states_entry: <span class="prelude-ty">Option</span>&lt;UnitStates&gt;,
-<a href=#748 id=748 data-nosnippet>748</a>    state_dbus_fetch: bool,
-<a href=#749 id=749 data-nosnippet>749</a>    service_stats_entry: <span class="prelude-ty">Option</span>&lt;ServiceStats&gt;,
-<a href=#750 id=750 data-nosnippet>750</a>    timer_stats_entry: <span class="prelude-ty">Option</span>&lt;TimerStats&gt;,
-<a href=#751 id=751 data-nosnippet>751</a>    duration_ms: f64,
-<a href=#752 id=752 data-nosnippet>752</a>}
-<a href=#753 id=753 data-nosnippet>753</a>
-<a href=#754 id=754 data-nosnippet>754</a><span class="doccomment">/// Whether to collect `TimerStats` for a unit.
-<a href=#755 id=755 data-nosnippet>755</a>///
-<a href=#756 id=756 data-nosnippet>756</a>/// A masked timer has none: it triggers no unit and all its settings are
-<a href=#757 id=757 data-nosnippet>757</a>/// systemd's defaults. It is still listed if it was enabled when it was masked.
-<a href=#758 id=758 data-nosnippet>758</a></span><span class="kw">fn </span>wants_timer_stats(unit: <span class="kw-2">&amp;</span>ListedUnit, config: <span class="kw-2">&amp;</span><span class="kw">crate</span>::config::TimersConfig) -&gt; bool {
-<a href=#759 id=759 data-nosnippet>759</a>    config.enabled
-<a href=#760 id=760 data-nosnippet>760</a>        &amp;&amp; unit.name.ends_with(SYSTEMD_TIMER_SUFFIX)
-<a href=#761 id=761 data-nosnippet>761</a>        &amp;&amp; unit.load_state != <span class="string">"masked"
-<a href=#762 id=762 data-nosnippet>762</a>        </span>&amp;&amp; name_is_wanted(<span class="kw-2">&amp;</span>unit.name, <span class="kw-2">&amp;</span>config.allowlist, <span class="kw-2">&amp;</span>config.blocklist)
-<a href=#763 id=763 data-nosnippet>763</a>}
-<a href=#764 id=764 data-nosnippet>764</a>
-<a href=#765 id=765 data-nosnippet>765</a><span class="doccomment">/// Pull all units from dbus and count how system is setup and behaving
-<a href=#766 id=766 data-nosnippet>766</a></span><span class="attr">#[tracing::instrument(level = <span class="string">"debug"</span>, skip(config, connection))]
-<a href=#767 id=767 data-nosnippet>767</a></span><span class="kw">pub async fn </span>parse_unit_state(
-<a href=#768 id=768 data-nosnippet>768</a>    config: <span class="kw-2">&amp;</span>Arc&lt;<span class="kw">crate</span>::config::Config&gt;,
-<a href=#769 id=769 data-nosnippet>769</a>    connection: <span class="kw-2">&amp;</span>zbus::Connection,
-<a href=#770 id=770 data-nosnippet>770</a>    fs_root: <span class="kw-2">&amp;</span>str,
-<a href=#771 id=771 data-nosnippet>771</a>) -&gt; <span class="prelude-ty">Result</span>&lt;SystemdUnitStats, MonitordUnitsError&gt; {
-<a href=#772 id=772 data-nosnippet>772</a>    <span class="kw">if </span>!config.units.state_stats_allowlist.is_empty() {
-<a href=#773 id=773 data-nosnippet>773</a>        <span class="macro">debug!</span>(
-<a href=#774 id=774 data-nosnippet>774</a>            <span class="string">"Using unit state allowlist: {:?}"</span>,
-<a href=#775 id=775 data-nosnippet>775</a>            config.units.state_stats_allowlist
-<a href=#776 id=776 data-nosnippet>776</a>        );
-<a href=#777 id=777 data-nosnippet>777</a>    }
-<a href=#778 id=778 data-nosnippet>778</a>
-<a href=#779 id=779 data-nosnippet>779</a>    <span class="kw">if </span>!config.units.state_stats_blocklist.is_empty() {
-<a href=#780 id=780 data-nosnippet>780</a>        <span class="macro">debug!</span>(
-<a href=#781 id=781 data-nosnippet>781</a>            <span class="string">"Using unit state blocklist: {:?}"</span>,
-<a href=#782 id=782 data-nosnippet>782</a>            config.units.state_stats_blocklist,
-<a href=#783 id=783 data-nosnippet>783</a>        );
-<a href=#784 id=784 data-nosnippet>784</a>    }
-<a href=#785 id=785 data-nosnippet>785</a>
-<a href=#786 id=786 data-nosnippet>786</a>    <span class="kw">let </span><span class="kw-2">mut </span>stats = SystemdUnitStats::default();
-<a href=#787 id=787 data-nosnippet>787</a>
-<a href=#788 id=788 data-nosnippet>788</a>    <span class="kw">let </span>p = <span class="kw">crate</span>::dbus::zbus_systemd::ManagerProxy::builder(connection)
-<a href=#789 id=789 data-nosnippet>789</a>        .cache_properties(zbus::proxy::CacheProperties::No)
-<a href=#790 id=790 data-nosnippet>790</a>        .build()
-<a href=#791 id=791 data-nosnippet>791</a>        .<span class="kw">await</span><span class="question-mark">?</span>;
-<a href=#792 id=792 data-nosnippet>792</a>
-<a href=#793 id=793 data-nosnippet>793</a>    <span class="comment">// Run filesystem collection and D-Bus list_units in parallel, timing each independently.
-<a href=#794 id=794 data-nosnippet>794</a>    </span><span class="kw">let </span>(unit_files_result, units_result) = <span class="macro">tokio::join!</span>(
-<a href=#795 id=795 data-nosnippet>795</a>        <span class="kw">async </span>{
-<a href=#796 id=796 data-nosnippet>796</a>            <span class="kw">let </span>start = Instant::now();
-<a href=#797 id=797 data-nosnippet>797</a>            <span class="kw">let </span>files = <span class="kw">if </span>config.units.unit_files {
-<a href=#798 id=798 data-nosnippet>798</a>                collect_unit_files_stats(fs_root).<span class="kw">await
-<a href=#799 id=799 data-nosnippet>799</a>            </span>} <span class="kw">else </span>{
-<a href=#800 id=800 data-nosnippet>800</a>                UnitFilesStats::default()
-<a href=#801 id=801 data-nosnippet>801</a>            };
-<a href=#802 id=802 data-nosnippet>802</a>            (files, start.elapsed().as_secs_f64() * <span class="number">1000.0</span>)
-<a href=#803 id=803 data-nosnippet>803</a>        },
-<a href=#804 id=804 data-nosnippet>804</a>        <span class="kw">async </span>{
-<a href=#805 id=805 data-nosnippet>805</a>            <span class="kw">let </span>start = Instant::now();
-<a href=#806 id=806 data-nosnippet>806</a>            <span class="kw">let </span>units = p.list_units().<span class="kw">await</span>;
-<a href=#807 id=807 data-nosnippet>807</a>            (units, start.elapsed().as_secs_f64() * <span class="number">1000.0</span>)
-<a href=#808 id=808 data-nosnippet>808</a>        },
-<a href=#809 id=809 data-nosnippet>809</a>    );
-<a href=#810 id=810 data-nosnippet>810</a>    <span class="kw">let </span>(unit_files, unit_files_ms) = unit_files_result;
-<a href=#811 id=811 data-nosnippet>811</a>    <span class="kw">let </span>(units_result, list_units_ms) = units_result;
-<a href=#812 id=812 data-nosnippet>812</a>    stats.collection_timings.unit_files_ms = unit_files_ms;
-<a href=#813 id=813 data-nosnippet>813</a>    stats.collection_timings.list_units_ms = list_units_ms;
-<a href=#814 id=814 data-nosnippet>814</a>    stats.unit_files = unit_files;
-<a href=#815 id=815 data-nosnippet>815</a>
-<a href=#816 id=816 data-nosnippet>816</a>    <span class="kw">let </span>units = units_result<span class="question-mark">?</span>;
-<a href=#817 id=817 data-nosnippet>817</a>    stats.total_units = units.len() <span class="kw">as </span>u64;
+<a href=#737 id=737 data-nosnippet>737</a>        user: UnitFilesScope {
+<a href=#738 id=738 data-nosnippet>738</a>            generated: HashMap::new(),
+<a href=#739 id=739 data-nosnippet>739</a>            transient: user_transient,
+<a href=#740 id=740 data-nosnippet>740</a>        },
+<a href=#741 id=741 data-nosnippet>741</a>    }
+<a href=#742 id=742 data-nosnippet>742</a>}
+<a href=#743 id=743 data-nosnippet>743</a>
+<a href=#744 id=744 data-nosnippet>744</a><span class="doccomment">/// Owned result of one unit's concurrent D-Bus work, merged into `SystemdUnitStats`
+<a href=#745 id=745 data-nosnippet>745</a>/// by the caller once the spawned task completes. Keeping this owned (rather than
+<a href=#746 id=746 data-nosnippet>746</a>/// mutating `SystemdUnitStats` from multiple concurrent tasks) avoids needing a
+<a href=#747 id=747 data-nosnippet>747</a>/// `Mutex`/`RwLock` around it.
+<a href=#748 id=748 data-nosnippet>748</a></span><span class="attr">#[derive(Default)]
+<a href=#749 id=749 data-nosnippet>749</a></span><span class="kw">struct </span>PerUnitOutcome {
+<a href=#750 id=750 data-nosnippet>750</a>    unit_name: String,
+<a href=#751 id=751 data-nosnippet>751</a>    unit_states_entry: <span class="prelude-ty">Option</span>&lt;UnitStates&gt;,
+<a href=#752 id=752 data-nosnippet>752</a>    state_dbus_fetch: bool,
+<a href=#753 id=753 data-nosnippet>753</a>    service_stats_entry: <span class="prelude-ty">Option</span>&lt;ServiceStats&gt;,
+<a href=#754 id=754 data-nosnippet>754</a>    timer_stats_entry: <span class="prelude-ty">Option</span>&lt;TimerStats&gt;,
+<a href=#755 id=755 data-nosnippet>755</a>    duration_ms: f64,
+<a href=#756 id=756 data-nosnippet>756</a>}
+<a href=#757 id=757 data-nosnippet>757</a>
+<a href=#758 id=758 data-nosnippet>758</a><span class="doccomment">/// Whether to collect `TimerStats` for a unit.
+<a href=#759 id=759 data-nosnippet>759</a>///
+<a href=#760 id=760 data-nosnippet>760</a>/// A masked timer has none: it triggers no unit and all its settings are
+<a href=#761 id=761 data-nosnippet>761</a>/// systemd's defaults. It is still listed if it was enabled when it was masked.
+<a href=#762 id=762 data-nosnippet>762</a></span><span class="kw">fn </span>wants_timer_stats(unit: <span class="kw-2">&amp;</span>ListedUnit, config: <span class="kw-2">&amp;</span><span class="kw">crate</span>::config::TimersConfig) -&gt; bool {
+<a href=#763 id=763 data-nosnippet>763</a>    config.enabled
+<a href=#764 id=764 data-nosnippet>764</a>        &amp;&amp; unit.name.ends_with(SYSTEMD_TIMER_SUFFIX)
+<a href=#765 id=765 data-nosnippet>765</a>        &amp;&amp; unit.load_state != <span class="string">"masked"
+<a href=#766 id=766 data-nosnippet>766</a>        </span>&amp;&amp; name_is_wanted(<span class="kw-2">&amp;</span>unit.name, <span class="kw-2">&amp;</span>config.allowlist, <span class="kw-2">&amp;</span>config.blocklist)
+<a href=#767 id=767 data-nosnippet>767</a>}
+<a href=#768 id=768 data-nosnippet>768</a>
+<a href=#769 id=769 data-nosnippet>769</a><span class="doccomment">/// Whether `parse_state` has to ask if this is a oneshot service, which is
+<a href=#770 id=770 data-nosnippet>770</a>/// healthy while inactive.
+<a href=#771 id=771 data-nosnippet>771</a></span><span class="kw">fn </span>needs_oneshot_check(
+<a href=#772 id=772 data-nosnippet>772</a>    unit: <span class="kw-2">&amp;</span>ListedUnit,
+<a href=#773 id=773 data-nosnippet>773</a>    active_state: SystemdUnitActiveState,
+<a href=#774 id=774 data-nosnippet>774</a>    load_state: SystemdUnitLoadState,
+<a href=#775 id=775 data-nosnippet>775</a>    config: <span class="kw-2">&amp;</span><span class="kw">crate</span>::config::UnitsConfig,
+<a href=#776 id=776 data-nosnippet>776</a>) -&gt; bool {
+<a href=#777 id=777 data-nosnippet>777</a>    config.ignore_inactive_oneshot_services
+<a href=#778 id=778 data-nosnippet>778</a>        &amp;&amp; unit.name.ends_with(SYSTEMD_SERVICE_SUFFIX)
+<a href=#779 id=779 data-nosnippet>779</a>        &amp;&amp; <span class="macro">matches!</span>(active_state, SystemdUnitActiveState::inactive)
+<a href=#780 id=780 data-nosnippet>780</a>        &amp;&amp; <span class="macro">matches!</span>(load_state, SystemdUnitLoadState::loaded)
+<a href=#781 id=781 data-nosnippet>781</a>}
+<a href=#782 id=782 data-nosnippet>782</a>
+<a href=#783 id=783 data-nosnippet>783</a><span class="doccomment">/// Whether collecting this unit takes more than its `ListUnits` entry.
+<a href=#784 id=784 data-nosnippet>784</a>///
+<a href=#785 id=785 data-nosnippet>785</a>/// Only decides if the unit gets a `unit_collect` span, so it has to match what
+<a href=#786 id=786 data-nosnippet>786</a>/// the per-unit task in `parse_unit_state` fetches.
+<a href=#787 id=787 data-nosnippet>787</a></span><span class="kw">fn </span>needs_dbus_fetch(unit: <span class="kw-2">&amp;</span>ListedUnit, config: <span class="kw-2">&amp;</span><span class="kw">crate</span>::config::Config) -&gt; bool {
+<a href=#788 id=788 data-nosnippet>788</a>    <span class="kw">let </span>units = <span class="kw-2">&amp;</span>config.units;
+<a href=#789 id=789 data-nosnippet>789</a>    <span class="kw">let </span>state_needs_fetch = || {
+<a href=#790 id=790 data-nosnippet>790</a>        <span class="kw">let </span>(active_state, load_state) = unit_state(unit);
+<a href=#791 id=791 data-nosnippet>791</a>        units.state_stats
+<a href=#792 id=792 data-nosnippet>792</a>            &amp;&amp; name_is_wanted(
+<a href=#793 id=793 data-nosnippet>793</a>                <span class="kw-2">&amp;</span>unit.name,
+<a href=#794 id=794 data-nosnippet>794</a>                <span class="kw-2">&amp;</span>units.state_stats_allowlist,
+<a href=#795 id=795 data-nosnippet>795</a>                <span class="kw-2">&amp;</span>units.state_stats_blocklist,
+<a href=#796 id=796 data-nosnippet>796</a>            )
+<a href=#797 id=797 data-nosnippet>797</a>            &amp;&amp; (units.state_stats_time_in_state
+<a href=#798 id=798 data-nosnippet>798</a>                || needs_oneshot_check(unit, active_state, load_state, units))
+<a href=#799 id=799 data-nosnippet>799</a>    };
+<a href=#800 id=800 data-nosnippet>800</a>    name_is_listed(<span class="kw-2">&amp;</span>unit.name, <span class="kw-2">&amp;</span>config.services)
+<a href=#801 id=801 data-nosnippet>801</a>        || wants_timer_stats(unit, <span class="kw-2">&amp;</span>config.timers)
+<a href=#802 id=802 data-nosnippet>802</a>        || state_needs_fetch()
+<a href=#803 id=803 data-nosnippet>803</a>}
+<a href=#804 id=804 data-nosnippet>804</a>
+<a href=#805 id=805 data-nosnippet>805</a><span class="doccomment">/// Pull all units from dbus and count how system is setup and behaving
+<a href=#806 id=806 data-nosnippet>806</a></span><span class="attr">#[tracing::instrument(level = <span class="string">"debug"</span>, skip(config, connection))]
+<a href=#807 id=807 data-nosnippet>807</a></span><span class="kw">pub async fn </span>parse_unit_state(
+<a href=#808 id=808 data-nosnippet>808</a>    config: <span class="kw-2">&amp;</span>Arc&lt;<span class="kw">crate</span>::config::Config&gt;,
+<a href=#809 id=809 data-nosnippet>809</a>    connection: <span class="kw-2">&amp;</span>zbus::Connection,
+<a href=#810 id=810 data-nosnippet>810</a>    fs_root: <span class="kw-2">&amp;</span>str,
+<a href=#811 id=811 data-nosnippet>811</a>) -&gt; <span class="prelude-ty">Result</span>&lt;SystemdUnitStats, MonitordUnitsError&gt; {
+<a href=#812 id=812 data-nosnippet>812</a>    <span class="kw">if </span>!config.units.state_stats_allowlist.is_empty() {
+<a href=#813 id=813 data-nosnippet>813</a>        <span class="macro">debug!</span>(
+<a href=#814 id=814 data-nosnippet>814</a>            <span class="string">"Using unit state allowlist: {:?}"</span>,
+<a href=#815 id=815 data-nosnippet>815</a>            config.units.state_stats_allowlist
+<a href=#816 id=816 data-nosnippet>816</a>        );
+<a href=#817 id=817 data-nosnippet>817</a>    }
 <a href=#818 id=818 data-nosnippet>818</a>
-<a href=#819 id=819 data-nosnippet>819</a>    <span class="kw">let </span>per_unit_loop_start = Instant::now();
-<a href=#820 id=820 data-nosnippet>820</a>    <span class="kw">let </span><span class="kw-2">mut </span>state_dbus_fetches: u64 = <span class="number">0</span>;
-<a href=#821 id=821 data-nosnippet>821</a>    <span class="kw">let </span><span class="kw-2">mut </span>service_dbus_fetches: u64 = <span class="number">0</span>;
-<a href=#822 id=822 data-nosnippet>822</a>    <span class="kw">let </span><span class="kw-2">mut </span>timer_dbus_fetches: u64 = <span class="number">0</span>;
-<a href=#823 id=823 data-nosnippet>823</a>
-<a href=#824 id=824 data-nosnippet>824</a>    <span class="comment">// Cheap synchronous unit-type/state counting first, separate from the
-<a href=#825 id=825 data-nosnippet>825</a>    // concurrent D-Bus work below — no .await, so no reason to involve the
-<a href=#826 id=826 data-nosnippet>826</a>    // per-unit tasks in it.
-<a href=#827 id=827 data-nosnippet>827</a>    </span><span class="kw">let </span>listed_units: Vec&lt;ListedUnit&gt; = units.into_iter().map(ListedUnit::from).collect();
-<a href=#828 id=828 data-nosnippet>828</a>    <span class="kw">for </span>unit <span class="kw">in </span><span class="kw-2">&amp;</span>listed_units {
-<a href=#829 id=829 data-nosnippet>829</a>        parse_unit(<span class="kw-2">&amp;mut </span>stats, unit);
-<a href=#830 id=830 data-nosnippet>830</a>    }
-<a href=#831 id=831 data-nosnippet>831</a>
-<a href=#832 id=832 data-nosnippet>832</a>    <span class="comment">// Bounded-concurrency D-Bus work per unit. A semaphore (rather than an
-<a href=#833 id=833 data-nosnippet>833</a>    // unbounded join) caps how many units are in flight at once: a burst of
-<a href=#834 id=834 data-nosnippet>834</a>    // simultaneous D-Bus calls could itself worsen host-level IPC contention
-<a href=#835 id=835 data-nosnippet>835</a>    // on hosts where per-call latency is already elevated, which is exactly
-<a href=#836 id=836 data-nosnippet>836</a>    // the failure mode this loop exists to avoid.
-<a href=#837 id=837 data-nosnippet>837</a>    </span><span class="kw">let </span>semaphore = Arc::new(Semaphore::new(
-<a href=#838 id=838 data-nosnippet>838</a>        config.units.per_unit_concurrency.max(<span class="number">1</span>) <span class="kw">as </span>usize
-<a href=#839 id=839 data-nosnippet>839</a>    ));
-<a href=#840 id=840 data-nosnippet>840</a>    <span class="comment">// Captured once, outside the loop: `JoinSet::spawn` runs each unit on a new
-<a href=#841 id=841 data-nosnippet>841</a>    // task, and tracing spans do not cross task boundaries automatically. Without
-<a href=#842 id=842 data-nosnippet>842</a>    // attaching this as the explicit parent below, every `unit_collect` span
-<a href=#843 id=843 data-nosnippet>843</a>    // becomes its own unrelated root trace instead of a child of this collector.
-<a href=#844 id=844 data-nosnippet>844</a>    </span><span class="kw">let </span>parent_span = tracing::Span::current();
-<a href=#845 id=845 data-nosnippet>845</a>    <span class="comment">// Host-wide memory numbers for the `memory_available` fold, read once
-<a href=#846 id=846 data-nosnippet>846</a>    // per collection cycle and shared by every unit (rather than once per
-<a href=#847 id=847 data-nosnippet>847</a>    // service inside `parse_service`).
-<a href=#848 id=848 data-nosnippet>848</a>    </span><span class="kw">let </span>host_memory = <span class="kw">crate</span>::cgroup::read_host_memory().<span class="kw">await</span>;
-<a href=#849 id=849 data-nosnippet>849</a>    <span class="kw">let </span><span class="kw-2">mut </span>join_set: JoinSet&lt;PerUnitOutcome&gt; = JoinSet::new();
-<a href=#850 id=850 data-nosnippet>850</a>    <span class="kw">for </span>unit <span class="kw">in </span>listed_units {
-<a href=#851 id=851 data-nosnippet>851</a>        <span class="kw">let </span>semaphore = Arc::clone(<span class="kw-2">&amp;</span>semaphore);
-<a href=#852 id=852 data-nosnippet>852</a>        <span class="kw">let </span>config = Arc::clone(config);
-<a href=#853 id=853 data-nosnippet>853</a>        <span class="kw">let </span>connection = connection.clone();
-<a href=#854 id=854 data-nosnippet>854</a>        <span class="kw">let </span>parent_span = parent_span.clone();
-<a href=#855 id=855 data-nosnippet>855</a>        <span class="kw">let </span>fs_root = fs_root.to_string();
-<a href=#856 id=856 data-nosnippet>856</a>        join_set.spawn(<span class="kw">async move </span>{
-<a href=#857 id=857 data-nosnippet>857</a>            <span class="kw">let </span>_permit = semaphore
-<a href=#858 id=858 data-nosnippet>858</a>                .acquire()
-<a href=#859 id=859 data-nosnippet>859</a>                .<span class="kw">await
-<a href=#860 id=860 data-nosnippet>860</a>                </span>.expect(<span class="string">"semaphore closed unexpectedly"</span>);
-<a href=#861 id=861 data-nosnippet>861</a>            <span class="kw">let </span>unit_collect_start = Instant::now();
-<a href=#862 id=862 data-nosnippet>862</a>            <span class="kw">let </span>span =
-<a href=#863 id=863 data-nosnippet>863</a>                <span class="macro">tracing::debug_span!</span>(parent: <span class="kw-2">&amp;</span>parent_span, <span class="string">"unit_collect"</span>, unit = %unit.name);
-<a href=#864 id=864 data-nosnippet>864</a>            <span class="kw">let </span><span class="kw-2">mut </span>outcome = <span class="kw">async </span>{
-<a href=#865 id=865 data-nosnippet>865</a>                <span class="kw">let </span><span class="kw-2">mut </span>outcome = PerUnitOutcome {
-<a href=#866 id=866 data-nosnippet>866</a>                    unit_name: unit.name.clone(),
-<a href=#867 id=867 data-nosnippet>867</a>                    ..Default::default()
-<a href=#868 id=868 data-nosnippet>868</a>                };
-<a href=#869 id=869 data-nosnippet>869</a>
-<a href=#870 id=870 data-nosnippet>870</a>                <span class="comment">// Collect per unit state stats - ActiveState + LoadState.
-<a href=#871 id=871 data-nosnippet>871</a>                // Not collecting SubState (yet). A D-Bus error on one unit
-<a href=#872 id=872 data-nosnippet>872</a>                // is logged and skipped rather than aborting the whole
-<a href=#873 id=873 data-nosnippet>873</a>                // collection cycle for every other unit.
-<a href=#874 id=874 data-nosnippet>874</a>                </span><span class="kw">if </span>config.units.state_stats {
-<a href=#875 id=875 data-nosnippet>875</a>                    <span class="kw">match </span>parse_state(<span class="kw-2">&amp;</span>unit, <span class="kw-2">&amp;</span>config.units, <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>connection)).<span class="kw">await </span>{
-<a href=#876 id=876 data-nosnippet>876</a>                        <span class="prelude-val">Ok</span>((did_fetch, entry)) =&gt; {
-<a href=#877 id=877 data-nosnippet>877</a>                            outcome.state_dbus_fetch = did_fetch;
-<a href=#878 id=878 data-nosnippet>878</a>                            outcome.unit_states_entry = entry;
-<a href=#879 id=879 data-nosnippet>879</a>                        }
-<a href=#880 id=880 data-nosnippet>880</a>                        <span class="prelude-val">Err</span>(err) =&gt; {
-<a href=#881 id=881 data-nosnippet>881</a>                            <span class="macro">error!</span>(<span class="string">"Unable to get state for {}: {:?}"</span>, unit.name, err);
-<a href=#882 id=882 data-nosnippet>882</a>                        }
-<a href=#883 id=883 data-nosnippet>883</a>                    }
-<a href=#884 id=884 data-nosnippet>884</a>                }
-<a href=#885 id=885 data-nosnippet>885</a>
-<a href=#886 id=886 data-nosnippet>886</a>                <span class="comment">// Collect service stats
-<a href=#887 id=887 data-nosnippet>887</a>                </span><span class="kw">if </span>name_is_listed(<span class="kw-2">&amp;</span>unit.name, <span class="kw-2">&amp;</span>config.services) {
-<a href=#888 id=888 data-nosnippet>888</a>                    <span class="macro">debug!</span>(<span class="string">"Collecting service stats for {:?}"</span>, <span class="kw-2">&amp;</span>unit);
-<a href=#889 id=889 data-nosnippet>889</a>                    <span class="kw">match </span>parse_service(
-<a href=#890 id=890 data-nosnippet>890</a>                        <span class="kw-2">&amp;</span>connection,
-<a href=#891 id=891 data-nosnippet>891</a>                        <span class="kw-2">&amp;</span>unit.name,
-<a href=#892 id=892 data-nosnippet>892</a>                        <span class="kw-2">&amp;</span>unit.unit_object_path,
-<a href=#893 id=893 data-nosnippet>893</a>                        <span class="kw-2">&amp;</span>fs_root,
-<a href=#894 id=894 data-nosnippet>894</a>                        host_memory,
-<a href=#895 id=895 data-nosnippet>895</a>                    )
-<a href=#896 id=896 data-nosnippet>896</a>                    .<span class="kw">await
-<a href=#897 id=897 data-nosnippet>897</a>                    </span>{
-<a href=#898 id=898 data-nosnippet>898</a>                        <span class="prelude-val">Ok</span>(service_stats) =&gt; outcome.service_stats_entry = <span class="prelude-val">Some</span>(service_stats),
-<a href=#899 id=899 data-nosnippet>899</a>                        <span class="prelude-val">Err</span>(err) =&gt; <span class="macro">error!</span>(
-<a href=#900 id=900 data-nosnippet>900</a>                            <span class="string">"Unable to get service stats for {} {}: {:#?}"</span>,
-<a href=#901 id=901 data-nosnippet>901</a>                            <span class="kw-2">&amp;</span>unit.name, <span class="kw-2">&amp;</span>unit.unit_object_path, err
-<a href=#902 id=902 data-nosnippet>902</a>                        ),
-<a href=#903 id=903 data-nosnippet>903</a>                    }
-<a href=#904 id=904 data-nosnippet>904</a>                }
-<a href=#905 id=905 data-nosnippet>905</a>
-<a href=#906 id=906 data-nosnippet>906</a>                <span class="comment">// Collect timer stats
-<a href=#907 id=907 data-nosnippet>907</a>                </span><span class="kw">if </span>wants_timer_stats(<span class="kw-2">&amp;</span>unit, <span class="kw-2">&amp;</span>config.timers) {
-<a href=#908 id=908 data-nosnippet>908</a>                    <span class="kw">match </span><span class="kw">crate</span>::timer::collect_timer_stats(<span class="kw-2">&amp;</span>connection, <span class="kw-2">&amp;</span>unit).<span class="kw">await </span>{
-<a href=#909 id=909 data-nosnippet>909</a>                        <span class="prelude-val">Ok</span>(ts) =&gt; outcome.timer_stats_entry = <span class="prelude-val">Some</span>(ts),
-<a href=#910 id=910 data-nosnippet>910</a>                        <span class="prelude-val">Err</span>(err) =&gt; <span class="macro">error!</span>(<span class="string">"Failed to get {} stats: {:#?}"</span>, <span class="kw-2">&amp;</span>unit.name, err),
-<a href=#911 id=911 data-nosnippet>911</a>                    }
-<a href=#912 id=912 data-nosnippet>912</a>                }
-<a href=#913 id=913 data-nosnippet>913</a>
-<a href=#914 id=914 data-nosnippet>914</a>                outcome
-<a href=#915 id=915 data-nosnippet>915</a>            }
-<a href=#916 id=916 data-nosnippet>916</a>            .instrument(span)
-<a href=#917 id=917 data-nosnippet>917</a>            .<span class="kw">await</span>;
-<a href=#918 id=918 data-nosnippet>918</a>
-<a href=#919 id=919 data-nosnippet>919</a>            outcome.duration_ms = unit_collect_start.elapsed().as_secs_f64() * <span class="number">1000.0</span>;
-<a href=#920 id=920 data-nosnippet>920</a>            outcome
-<a href=#921 id=921 data-nosnippet>921</a>        });
-<a href=#922 id=922 data-nosnippet>922</a>    }
-<a href=#923 id=923 data-nosnippet>923</a>
-<a href=#924 id=924 data-nosnippet>924</a>    <span class="kw">let </span><span class="kw-2">mut </span>slowest_units: Vec&lt;(String, f64)&gt; = Vec::new();
-<a href=#925 id=925 data-nosnippet>925</a>    <span class="kw">while let </span><span class="prelude-val">Some</span>(res) = join_set.join_next().<span class="kw">await </span>{
-<a href=#926 id=926 data-nosnippet>926</a>        <span class="kw">let </span>outcome = <span class="kw">match </span>res {
-<a href=#927 id=927 data-nosnippet>927</a>            <span class="prelude-val">Ok</span>(outcome) =&gt; outcome,
-<a href=#928 id=928 data-nosnippet>928</a>            <span class="prelude-val">Err</span>(err) =&gt; {
-<a href=#929 id=929 data-nosnippet>929</a>                <span class="macro">error!</span>(<span class="string">"Per-unit collection task failed to join: {:?}"</span>, err);
-<a href=#930 id=930 data-nosnippet>930</a>                <span class="kw">continue</span>;
-<a href=#931 id=931 data-nosnippet>931</a>            }
-<a href=#932 id=932 data-nosnippet>932</a>        };
-<a href=#933 id=933 data-nosnippet>933</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(entry) = outcome.unit_states_entry {
-<a href=#934 id=934 data-nosnippet>934</a>            stats.unit_states.insert(outcome.unit_name.clone(), entry);
-<a href=#935 id=935 data-nosnippet>935</a>        }
-<a href=#936 id=936 data-nosnippet>936</a>        <span class="kw">if </span>outcome.state_dbus_fetch {
-<a href=#937 id=937 data-nosnippet>937</a>            state_dbus_fetches += <span class="number">1</span>;
-<a href=#938 id=938 data-nosnippet>938</a>        }
-<a href=#939 id=939 data-nosnippet>939</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(service_stats) = outcome.service_stats_entry {
-<a href=#940 id=940 data-nosnippet>940</a>            stats
-<a href=#941 id=941 data-nosnippet>941</a>                .service_stats
-<a href=#942 id=942 data-nosnippet>942</a>                .insert(outcome.unit_name.clone(), service_stats);
-<a href=#943 id=943 data-nosnippet>943</a>            service_dbus_fetches += <span class="number">1</span>;
-<a href=#944 id=944 data-nosnippet>944</a>        }
-<a href=#945 id=945 data-nosnippet>945</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(ts) = outcome.timer_stats_entry {
-<a href=#946 id=946 data-nosnippet>946</a>            <span class="kw">if </span>ts.persistent {
-<a href=#947 id=947 data-nosnippet>947</a>                stats.timer_persistent_units += <span class="number">1</span>;
-<a href=#948 id=948 data-nosnippet>948</a>            }
-<a href=#949 id=949 data-nosnippet>949</a>            <span class="kw">if </span>ts.remain_after_elapse {
-<a href=#950 id=950 data-nosnippet>950</a>                stats.timer_remain_after_elapse += <span class="number">1</span>;
-<a href=#951 id=951 data-nosnippet>951</a>            }
-<a href=#952 id=952 data-nosnippet>952</a>            stats.timer_stats.insert(outcome.unit_name.clone(), ts);
-<a href=#953 id=953 data-nosnippet>953</a>            timer_dbus_fetches += <span class="number">1</span>;
-<a href=#954 id=954 data-nosnippet>954</a>        }
-<a href=#955 id=955 data-nosnippet>955</a>        <span class="kw">if </span>config.units.slowest_units_count &gt; <span class="number">0 </span>{
-<a href=#956 id=956 data-nosnippet>956</a>            slowest_units.push((outcome.unit_name, outcome.duration_ms));
-<a href=#957 id=957 data-nosnippet>957</a>        }
-<a href=#958 id=958 data-nosnippet>958</a>    }
-<a href=#959 id=959 data-nosnippet>959</a>
-<a href=#960 id=960 data-nosnippet>960</a>    <span class="kw">if </span>config.units.slowest_units_count &gt; <span class="number">0 </span>{
-<a href=#961 id=961 data-nosnippet>961</a>        slowest_units.sort_by(|a, b| b.<span class="number">1</span>.partial_cmp(<span class="kw-2">&amp;</span>a.<span class="number">1</span>).unwrap_or(std::cmp::Ordering::Equal));
-<a href=#962 id=962 data-nosnippet>962</a>        slowest_units.truncate(config.units.slowest_units_count <span class="kw">as </span>usize);
-<a href=#963 id=963 data-nosnippet>963</a>        stats.collection_timings.slowest_units = slowest_units;
-<a href=#964 id=964 data-nosnippet>964</a>    }
-<a href=#965 id=965 data-nosnippet>965</a>
-<a href=#966 id=966 data-nosnippet>966</a>    <span class="kw">let </span>per_unit_loop_elapsed = per_unit_loop_start.elapsed();
-<a href=#967 id=967 data-nosnippet>967</a>    stats.collection_timings.per_unit_loop_ms = per_unit_loop_elapsed.as_secs_f64() * <span class="number">1000.0</span>;
-<a href=#968 id=968 data-nosnippet>968</a>    stats.collection_timings.state_dbus_fetches = state_dbus_fetches;
-<a href=#969 id=969 data-nosnippet>969</a>    stats.collection_timings.service_dbus_fetches = service_dbus_fetches;
-<a href=#970 id=970 data-nosnippet>970</a>    stats.collection_timings.timer_dbus_fetches = timer_dbus_fetches;
-<a href=#971 id=971 data-nosnippet>971</a>
-<a href=#972 id=972 data-nosnippet>972</a>    <span class="macro">debug!</span>(<span class="string">"unit stats: {:?}"</span>, stats);
-<a href=#973 id=973 data-nosnippet>973</a>    <span class="prelude-val">Ok</span>(stats)
-<a href=#974 id=974 data-nosnippet>974</a>}
-<a href=#975 id=975 data-nosnippet>975</a>
-<a href=#976 id=976 data-nosnippet>976</a><span class="doccomment">/// Async wrapper that can update unit stats when passed a locked struct.
-<a href=#977 id=977 data-nosnippet>977</a>/// `fs_root` is prepended to filesystem paths for unit file stats —
-<a href=#978 id=978 data-nosnippet>978</a>/// empty string for the host, `/proc/&lt;pid&gt;/root` for containers.
-<a href=#979 id=979 data-nosnippet>979</a>///
-<a href=#980 id=980 data-nosnippet>980</a>/// The whole (potentially hundreds-of-D-Bus-calls) collection runs before the
-<a href=#981 id=981 data-nosnippet>981</a>/// write lock is taken, not while holding it: `locked_machine_stats` is
-<a href=#982 id=982 data-nosnippet>982</a>/// shared by every collector, so holding it across the entire per-unit loop
-<a href=#983 id=983 data-nosnippet>983</a>/// would block every other collector's own (often much quicker) write until
-<a href=#984 id=984 data-nosnippet>984</a>/// this collection finished.
-<a href=#985 id=985 data-nosnippet>985</a></span><span class="kw">pub async fn </span>update_unit_stats(
-<a href=#986 id=986 data-nosnippet>986</a>    config: Arc&lt;<span class="kw">crate</span>::config::Config&gt;,
-<a href=#987 id=987 data-nosnippet>987</a>    connection: zbus::Connection,
-<a href=#988 id=988 data-nosnippet>988</a>    locked_machine_stats: Arc&lt;RwLock&lt;MachineStats&gt;&gt;,
-<a href=#989 id=989 data-nosnippet>989</a>    fs_root: String,
-<a href=#990 id=990 data-nosnippet>990</a>) -&gt; anyhow::Result&lt;()&gt; {
-<a href=#991 id=991 data-nosnippet>991</a>    <span class="kw">let </span>units_stats = parse_unit_state(<span class="kw-2">&amp;</span>config, <span class="kw-2">&amp;</span>connection, <span class="kw-2">&amp;</span>fs_root).<span class="kw">await</span>;
-<a href=#992 id=992 data-nosnippet>992</a>    <span class="kw">let </span><span class="kw-2">mut </span>machine_stats = locked_machine_stats.write().<span class="kw">await</span>;
-<a href=#993 id=993 data-nosnippet>993</a>    <span class="kw">match </span>units_stats {
-<a href=#994 id=994 data-nosnippet>994</a>        <span class="prelude-val">Ok</span>(units_stats) =&gt; machine_stats.units = units_stats,
-<a href=#995 id=995 data-nosnippet>995</a>        <span class="prelude-val">Err</span>(err) =&gt; <span class="macro">error!</span>(<span class="string">"units stats failed: {:?}"</span>, err),
-<a href=#996 id=996 data-nosnippet>996</a>    }
-<a href=#997 id=997 data-nosnippet>997</a>    <span class="prelude-val">Ok</span>(())
-<a href=#998 id=998 data-nosnippet>998</a>}
-<a href=#999 id=999 data-nosnippet>999</a>
-<a href=#1000 id=1000 data-nosnippet>1000</a><span class="attr">#[cfg(test)]
-<a href=#1001 id=1001 data-nosnippet>1001</a></span><span class="kw">mod </span>tests {
-<a href=#1002 id=1002 data-nosnippet>1002</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
-<a href=#1003 id=1003 data-nosnippet>1003</a>    <span class="kw">use </span>std::collections::HashSet;
-<a href=#1004 id=1004 data-nosnippet>1004</a>    <span class="kw">use </span>strum::IntoEnumIterator;
-<a href=#1005 id=1005 data-nosnippet>1005</a>
-<a href=#1006 id=1006 data-nosnippet>1006</a>    <span class="kw">fn </span>get_unit_file() -&gt; ListedUnit {
-<a href=#1007 id=1007 data-nosnippet>1007</a>        ListedUnit {
-<a href=#1008 id=1008 data-nosnippet>1008</a>            name: String::from(<span class="string">"apport-autoreport.timer"</span>),
-<a href=#1009 id=1009 data-nosnippet>1009</a>            description: String::from(
-<a href=#1010 id=1010 data-nosnippet>1010</a>                <span class="string">"Process error reports when automatic reporting is enabled (timer based)"</span>,
-<a href=#1011 id=1011 data-nosnippet>1011</a>            ),
-<a href=#1012 id=1012 data-nosnippet>1012</a>            load_state: String::from(<span class="string">"loaded"</span>),
-<a href=#1013 id=1013 data-nosnippet>1013</a>            active_state: String::from(<span class="string">"inactive"</span>),
-<a href=#1014 id=1014 data-nosnippet>1014</a>            sub_state: String::from(<span class="string">"dead"</span>),
-<a href=#1015 id=1015 data-nosnippet>1015</a>            follow_unit: String::from(<span class="string">""</span>),
-<a href=#1016 id=1016 data-nosnippet>1016</a>            unit_object_path: ObjectPath::try_from(
-<a href=#1017 id=1017 data-nosnippet>1017</a>                <span class="string">"/org/freedesktop/systemd1/unit/apport_2dautoreport_2etimer"</span>,
-<a href=#1018 id=1018 data-nosnippet>1018</a>            )
-<a href=#1019 id=1019 data-nosnippet>1019</a>            .expect(<span class="string">"Unable to make an object path"</span>)
-<a href=#1020 id=1020 data-nosnippet>1020</a>            .into(),
-<a href=#1021 id=1021 data-nosnippet>1021</a>            job_id: <span class="number">0</span>,
-<a href=#1022 id=1022 data-nosnippet>1022</a>            job_type: String::from(<span class="string">""</span>),
-<a href=#1023 id=1023 data-nosnippet>1023</a>            job_object_path: ObjectPath::try_from(<span class="string">"/"</span>).unwrap().into(),
-<a href=#1024 id=1024 data-nosnippet>1024</a>        }
-<a href=#1025 id=1025 data-nosnippet>1025</a>    }
-<a href=#1026 id=1026 data-nosnippet>1026</a>
-<a href=#1027 id=1027 data-nosnippet>1027</a>    <span class="attr">#[tokio::test]
-<a href=#1028 id=1028 data-nosnippet>1028</a>    </span><span class="kw">async fn </span>test_state_parse() -&gt; <span class="prelude-ty">Result</span>&lt;(), MonitordUnitsError&gt; {
-<a href=#1029 id=1029 data-nosnippet>1029</a>        <span class="kw">let </span>test_unit_name = String::from(<span class="string">"apport-autoreport.timer"</span>);
-<a href=#1030 id=1030 data-nosnippet>1030</a>        <span class="kw">let </span>expected_stats = SystemdUnitStats {
-<a href=#1031 id=1031 data-nosnippet>1031</a>            activating_units: <span class="number">0</span>,
-<a href=#1032 id=1032 data-nosnippet>1032</a>            active_units: <span class="number">0</span>,
-<a href=#1033 id=1033 data-nosnippet>1033</a>            automount_units: <span class="number">0</span>,
-<a href=#1034 id=1034 data-nosnippet>1034</a>            device_units: <span class="number">0</span>,
-<a href=#1035 id=1035 data-nosnippet>1035</a>            failed_units: <span class="number">0</span>,
-<a href=#1036 id=1036 data-nosnippet>1036</a>            inactive_units: <span class="number">0</span>,
-<a href=#1037 id=1037 data-nosnippet>1037</a>            jobs_queued: <span class="number">0</span>,
-<a href=#1038 id=1038 data-nosnippet>1038</a>            loaded_units: <span class="number">0</span>,
-<a href=#1039 id=1039 data-nosnippet>1039</a>            masked_units: <span class="number">0</span>,
-<a href=#1040 id=1040 data-nosnippet>1040</a>            mount_units: <span class="number">0</span>,
-<a href=#1041 id=1041 data-nosnippet>1041</a>            not_found_units: <span class="number">0</span>,
-<a href=#1042 id=1042 data-nosnippet>1042</a>            path_units: <span class="number">0</span>,
-<a href=#1043 id=1043 data-nosnippet>1043</a>            scope_units: <span class="number">0</span>,
-<a href=#1044 id=1044 data-nosnippet>1044</a>            service_units: <span class="number">0</span>,
-<a href=#1045 id=1045 data-nosnippet>1045</a>            slice_units: <span class="number">0</span>,
-<a href=#1046 id=1046 data-nosnippet>1046</a>            socket_units: <span class="number">0</span>,
-<a href=#1047 id=1047 data-nosnippet>1047</a>            target_units: <span class="number">0</span>,
-<a href=#1048 id=1048 data-nosnippet>1048</a>            timer_units: <span class="number">0</span>,
-<a href=#1049 id=1049 data-nosnippet>1049</a>            timer_persistent_units: <span class="number">0</span>,
-<a href=#1050 id=1050 data-nosnippet>1050</a>            timer_remain_after_elapse: <span class="number">0</span>,
-<a href=#1051 id=1051 data-nosnippet>1051</a>            total_units: <span class="number">0</span>,
-<a href=#1052 id=1052 data-nosnippet>1052</a>            unit_files: UnitFilesStats::default(),
-<a href=#1053 id=1053 data-nosnippet>1053</a>            service_stats: HashMap::new(),
-<a href=#1054 id=1054 data-nosnippet>1054</a>            timer_stats: HashMap::new(),
-<a href=#1055 id=1055 data-nosnippet>1055</a>            unit_states: HashMap::from([(
-<a href=#1056 id=1056 data-nosnippet>1056</a>                test_unit_name.clone(),
-<a href=#1057 id=1057 data-nosnippet>1057</a>                UnitStates {
-<a href=#1058 id=1058 data-nosnippet>1058</a>                    active_state: SystemdUnitActiveState::inactive,
-<a href=#1059 id=1059 data-nosnippet>1059</a>                    load_state: SystemdUnitLoadState::loaded,
-<a href=#1060 id=1060 data-nosnippet>1060</a>                    unhealthy: <span class="bool-val">true</span>,
-<a href=#1061 id=1061 data-nosnippet>1061</a>                    time_in_state_usecs: <span class="prelude-val">None</span>,
-<a href=#1062 id=1062 data-nosnippet>1062</a>                },
-<a href=#1063 id=1063 data-nosnippet>1063</a>            )]),
-<a href=#1064 id=1064 data-nosnippet>1064</a>            collection_timings: UnitsCollectionTimings::default(),
-<a href=#1065 id=1065 data-nosnippet>1065</a>        };
-<a href=#1066 id=1066 data-nosnippet>1066</a>        <span class="kw">let </span><span class="kw-2">mut </span>stats = SystemdUnitStats::default();
-<a href=#1067 id=1067 data-nosnippet>1067</a>        <span class="kw">let </span>systemd_unit = get_unit_file();
-<a href=#1068 id=1068 data-nosnippet>1068</a>        <span class="kw">let </span><span class="kw-2">mut </span>config = <span class="kw">crate</span>::config::UnitsConfig::default();
-<a href=#1069 id=1069 data-nosnippet>1069</a>
-<a href=#1070 id=1070 data-nosnippet>1070</a>        <span class="comment">// Test no allow list or blocklist; with connection: None, parse_state
-<a href=#1071 id=1071 data-nosnippet>1071</a>        // takes the no-op path inside get_time_in_state and returns false.
-<a href=#1072 id=1072 data-nosnippet>1072</a>        </span><span class="kw">let </span>(did_fetch, entry) = parse_state(<span class="kw-2">&amp;</span>systemd_unit, <span class="kw-2">&amp;</span>config, <span class="prelude-val">None</span>).<span class="kw">await</span><span class="question-mark">?</span>;
-<a href=#1073 id=1073 data-nosnippet>1073</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(entry) = entry {
-<a href=#1074 id=1074 data-nosnippet>1074</a>            stats.unit_states.insert(systemd_unit.name.clone(), entry);
-<a href=#1075 id=1075 data-nosnippet>1075</a>        }
-<a href=#1076 id=1076 data-nosnippet>1076</a>        <span class="macro">assert_eq!</span>(expected_stats, stats);
-<a href=#1077 id=1077 data-nosnippet>1077</a>        <span class="macro">assert!</span>(!did_fetch);
-<a href=#1078 id=1078 data-nosnippet>1078</a>
-<a href=#1079 id=1079 data-nosnippet>1079</a>        <span class="comment">// Create an allow list
-<a href=#1080 id=1080 data-nosnippet>1080</a>        </span>config.state_stats_allowlist = HashSet::from([test_unit_name.to_uppercase()]);
-<a href=#1081 id=1081 data-nosnippet>1081</a>
-<a href=#1082 id=1082 data-nosnippet>1082</a>        <span class="comment">// test no blocklist and only allow list - Should equal the same as no lists above
-<a href=#1083 id=1083 data-nosnippet>1083</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>allowlist_stats = SystemdUnitStats::default();
-<a href=#1084 id=1084 data-nosnippet>1084</a>        <span class="kw">let </span>(did_fetch, entry) = parse_state(<span class="kw-2">&amp;</span>systemd_unit, <span class="kw-2">&amp;</span>config, <span class="prelude-val">None</span>).<span class="kw">await</span><span class="question-mark">?</span>;
-<a href=#1085 id=1085 data-nosnippet>1085</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(entry) = entry {
-<a href=#1086 id=1086 data-nosnippet>1086</a>            allowlist_stats
-<a href=#1087 id=1087 data-nosnippet>1087</a>                .unit_states
-<a href=#1088 id=1088 data-nosnippet>1088</a>                .insert(systemd_unit.name.clone(), entry);
-<a href=#1089 id=1089 data-nosnippet>1089</a>        }
-<a href=#1090 id=1090 data-nosnippet>1090</a>        <span class="macro">assert_eq!</span>(expected_stats, allowlist_stats);
-<a href=#1091 id=1091 data-nosnippet>1091</a>        <span class="macro">assert!</span>(!did_fetch);
-<a href=#1092 id=1092 data-nosnippet>1092</a>
-<a href=#1093 id=1093 data-nosnippet>1093</a>        <span class="comment">// Now add a blocklist
-<a href=#1094 id=1094 data-nosnippet>1094</a>        </span>config.state_stats_blocklist = HashSet::from([test_unit_name.to_uppercase()]);
-<a href=#1095 id=1095 data-nosnippet>1095</a>
-<a href=#1096 id=1096 data-nosnippet>1096</a>        <span class="comment">// test blocklist with allow list (show it's preferred)
-<a href=#1097 id=1097 data-nosnippet>1097</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>blocklist_stats = SystemdUnitStats::default();
-<a href=#1098 id=1098 data-nosnippet>1098</a>        <span class="kw">let </span>expected_blocklist_stats = SystemdUnitStats::default();
-<a href=#1099 id=1099 data-nosnippet>1099</a>        <span class="kw">let </span>(did_fetch, entry) = parse_state(<span class="kw-2">&amp;</span>systemd_unit, <span class="kw-2">&amp;</span>config, <span class="prelude-val">None</span>).<span class="kw">await</span><span class="question-mark">?</span>;
-<a href=#1100 id=1100 data-nosnippet>1100</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(entry) = entry {
-<a href=#1101 id=1101 data-nosnippet>1101</a>            blocklist_stats
-<a href=#1102 id=1102 data-nosnippet>1102</a>                .unit_states
-<a href=#1103 id=1103 data-nosnippet>1103</a>                .insert(systemd_unit.name.clone(), entry);
-<a href=#1104 id=1104 data-nosnippet>1104</a>        }
-<a href=#1105 id=1105 data-nosnippet>1105</a>        <span class="macro">assert_eq!</span>(expected_blocklist_stats, blocklist_stats);
-<a href=#1106 id=1106 data-nosnippet>1106</a>        <span class="comment">// Blocklist short-circuit must NOT count as a D-Bus fetch.
-<a href=#1107 id=1107 data-nosnippet>1107</a>        </span><span class="macro">assert!</span>(!did_fetch);
-<a href=#1108 id=1108 data-nosnippet>1108</a>        <span class="prelude-val">Ok</span>(())
-<a href=#1109 id=1109 data-nosnippet>1109</a>    }
-<a href=#1110 id=1110 data-nosnippet>1110</a>
-<a href=#1111 id=1111 data-nosnippet>1111</a>    <span class="attr">#[test]
-<a href=#1112 id=1112 data-nosnippet>1112</a>    </span><span class="kw">fn </span>test_wants_timer_stats() {
-<a href=#1113 id=1113 data-nosnippet>1113</a>        <span class="kw">let </span><span class="kw-2">mut </span>config = <span class="kw">crate</span>::config::TimersConfig {
-<a href=#1114 id=1114 data-nosnippet>1114</a>            enabled: <span class="bool-val">true</span>,
-<a href=#1115 id=1115 data-nosnippet>1115</a>            ..Default::default()
-<a href=#1116 id=1116 data-nosnippet>1116</a>        };
-<a href=#1117 id=1117 data-nosnippet>1117</a>        <span class="kw">let </span>timer = get_unit_file();
-<a href=#1118 id=1118 data-nosnippet>1118</a>        <span class="macro">assert!</span>(wants_timer_stats(<span class="kw-2">&amp;</span>timer, <span class="kw-2">&amp;</span>config));
-<a href=#1119 id=1119 data-nosnippet>1119</a>
-<a href=#1120 id=1120 data-nosnippet>1120</a>        <span class="kw">let </span><span class="kw-2">mut </span>masked = get_unit_file();
-<a href=#1121 id=1121 data-nosnippet>1121</a>        masked.load_state = <span class="string">"masked"</span>.to_string();
-<a href=#1122 id=1122 data-nosnippet>1122</a>        <span class="macro">assert!</span>(!wants_timer_stats(<span class="kw-2">&amp;</span>masked, <span class="kw-2">&amp;</span>config));
+<a href=#819 id=819 data-nosnippet>819</a>    <span class="kw">if </span>!config.units.state_stats_blocklist.is_empty() {
+<a href=#820 id=820 data-nosnippet>820</a>        <span class="macro">debug!</span>(
+<a href=#821 id=821 data-nosnippet>821</a>            <span class="string">"Using unit state blocklist: {:?}"</span>,
+<a href=#822 id=822 data-nosnippet>822</a>            config.units.state_stats_blocklist,
+<a href=#823 id=823 data-nosnippet>823</a>        );
+<a href=#824 id=824 data-nosnippet>824</a>    }
+<a href=#825 id=825 data-nosnippet>825</a>
+<a href=#826 id=826 data-nosnippet>826</a>    <span class="kw">let </span><span class="kw-2">mut </span>stats = SystemdUnitStats::default();
+<a href=#827 id=827 data-nosnippet>827</a>
+<a href=#828 id=828 data-nosnippet>828</a>    <span class="kw">let </span>p = <span class="kw">crate</span>::dbus::zbus_systemd::ManagerProxy::builder(connection)
+<a href=#829 id=829 data-nosnippet>829</a>        .cache_properties(zbus::proxy::CacheProperties::No)
+<a href=#830 id=830 data-nosnippet>830</a>        .build()
+<a href=#831 id=831 data-nosnippet>831</a>        .<span class="kw">await</span><span class="question-mark">?</span>;
+<a href=#832 id=832 data-nosnippet>832</a>
+<a href=#833 id=833 data-nosnippet>833</a>    <span class="comment">// Run filesystem collection and D-Bus list_units in parallel, timing each independently.
+<a href=#834 id=834 data-nosnippet>834</a>    </span><span class="kw">let </span>(unit_files_result, units_result) = <span class="macro">tokio::join!</span>(
+<a href=#835 id=835 data-nosnippet>835</a>        <span class="kw">async </span>{
+<a href=#836 id=836 data-nosnippet>836</a>            <span class="kw">let </span>start = Instant::now();
+<a href=#837 id=837 data-nosnippet>837</a>            <span class="kw">let </span>files = <span class="kw">if </span>config.units.unit_files {
+<a href=#838 id=838 data-nosnippet>838</a>                collect_unit_files_stats(fs_root).<span class="kw">await
+<a href=#839 id=839 data-nosnippet>839</a>            </span>} <span class="kw">else </span>{
+<a href=#840 id=840 data-nosnippet>840</a>                UnitFilesStats::default()
+<a href=#841 id=841 data-nosnippet>841</a>            };
+<a href=#842 id=842 data-nosnippet>842</a>            (files, start.elapsed().as_secs_f64() * <span class="number">1000.0</span>)
+<a href=#843 id=843 data-nosnippet>843</a>        },
+<a href=#844 id=844 data-nosnippet>844</a>        <span class="kw">async </span>{
+<a href=#845 id=845 data-nosnippet>845</a>            <span class="kw">let </span>start = Instant::now();
+<a href=#846 id=846 data-nosnippet>846</a>            <span class="kw">let </span>units = p.list_units().<span class="kw">await</span>;
+<a href=#847 id=847 data-nosnippet>847</a>            (units, start.elapsed().as_secs_f64() * <span class="number">1000.0</span>)
+<a href=#848 id=848 data-nosnippet>848</a>        },
+<a href=#849 id=849 data-nosnippet>849</a>    );
+<a href=#850 id=850 data-nosnippet>850</a>    <span class="kw">let </span>(unit_files, unit_files_ms) = unit_files_result;
+<a href=#851 id=851 data-nosnippet>851</a>    <span class="kw">let </span>(units_result, list_units_ms) = units_result;
+<a href=#852 id=852 data-nosnippet>852</a>    stats.collection_timings.unit_files_ms = unit_files_ms;
+<a href=#853 id=853 data-nosnippet>853</a>    stats.collection_timings.list_units_ms = list_units_ms;
+<a href=#854 id=854 data-nosnippet>854</a>    stats.unit_files = unit_files;
+<a href=#855 id=855 data-nosnippet>855</a>
+<a href=#856 id=856 data-nosnippet>856</a>    <span class="kw">let </span>units = units_result<span class="question-mark">?</span>;
+<a href=#857 id=857 data-nosnippet>857</a>    stats.total_units = units.len() <span class="kw">as </span>u64;
+<a href=#858 id=858 data-nosnippet>858</a>
+<a href=#859 id=859 data-nosnippet>859</a>    <span class="kw">let </span>per_unit_loop_start = Instant::now();
+<a href=#860 id=860 data-nosnippet>860</a>    <span class="kw">let </span><span class="kw-2">mut </span>state_dbus_fetches: u64 = <span class="number">0</span>;
+<a href=#861 id=861 data-nosnippet>861</a>    <span class="kw">let </span><span class="kw-2">mut </span>service_dbus_fetches: u64 = <span class="number">0</span>;
+<a href=#862 id=862 data-nosnippet>862</a>    <span class="kw">let </span><span class="kw-2">mut </span>timer_dbus_fetches: u64 = <span class="number">0</span>;
+<a href=#863 id=863 data-nosnippet>863</a>
+<a href=#864 id=864 data-nosnippet>864</a>    <span class="comment">// Cheap synchronous unit-type/state counting first, separate from the
+<a href=#865 id=865 data-nosnippet>865</a>    // concurrent D-Bus work below — no .await, so no reason to involve the
+<a href=#866 id=866 data-nosnippet>866</a>    // per-unit tasks in it.
+<a href=#867 id=867 data-nosnippet>867</a>    </span><span class="kw">let </span>listed_units: Vec&lt;ListedUnit&gt; = units.into_iter().map(ListedUnit::from).collect();
+<a href=#868 id=868 data-nosnippet>868</a>    <span class="kw">for </span>unit <span class="kw">in </span><span class="kw-2">&amp;</span>listed_units {
+<a href=#869 id=869 data-nosnippet>869</a>        parse_unit(<span class="kw-2">&amp;mut </span>stats, unit);
+<a href=#870 id=870 data-nosnippet>870</a>    }
+<a href=#871 id=871 data-nosnippet>871</a>
+<a href=#872 id=872 data-nosnippet>872</a>    <span class="comment">// Bounded-concurrency D-Bus work per unit. A semaphore (rather than an
+<a href=#873 id=873 data-nosnippet>873</a>    // unbounded join) caps how many units are in flight at once: a burst of
+<a href=#874 id=874 data-nosnippet>874</a>    // simultaneous D-Bus calls could itself worsen host-level IPC contention
+<a href=#875 id=875 data-nosnippet>875</a>    // on hosts where per-call latency is already elevated, which is exactly
+<a href=#876 id=876 data-nosnippet>876</a>    // the failure mode this loop exists to avoid.
+<a href=#877 id=877 data-nosnippet>877</a>    </span><span class="kw">let </span>semaphore = Arc::new(Semaphore::new(
+<a href=#878 id=878 data-nosnippet>878</a>        config.units.per_unit_concurrency.max(<span class="number">1</span>) <span class="kw">as </span>usize
+<a href=#879 id=879 data-nosnippet>879</a>    ));
+<a href=#880 id=880 data-nosnippet>880</a>    <span class="comment">// Captured once, outside the loop: `JoinSet::spawn` runs each unit on a new
+<a href=#881 id=881 data-nosnippet>881</a>    // task, and tracing spans do not cross task boundaries automatically. Without
+<a href=#882 id=882 data-nosnippet>882</a>    // attaching this as the explicit parent below, every `unit_collect` span
+<a href=#883 id=883 data-nosnippet>883</a>    // becomes its own unrelated root trace instead of a child of this collector.
+<a href=#884 id=884 data-nosnippet>884</a>    </span><span class="kw">let </span>parent_span = tracing::Span::current();
+<a href=#885 id=885 data-nosnippet>885</a>    <span class="comment">// Host-wide memory numbers for the `memory_available` fold, read once
+<a href=#886 id=886 data-nosnippet>886</a>    // per collection cycle and shared by every unit (rather than once per
+<a href=#887 id=887 data-nosnippet>887</a>    // service inside `parse_service`).
+<a href=#888 id=888 data-nosnippet>888</a>    </span><span class="kw">let </span>host_memory = <span class="kw">crate</span>::cgroup::read_host_memory().<span class="kw">await</span>;
+<a href=#889 id=889 data-nosnippet>889</a>    <span class="kw">let </span><span class="kw-2">mut </span>join_set: JoinSet&lt;PerUnitOutcome&gt; = JoinSet::new();
+<a href=#890 id=890 data-nosnippet>890</a>    <span class="kw">for </span>unit <span class="kw">in </span>listed_units {
+<a href=#891 id=891 data-nosnippet>891</a>        <span class="kw">let </span>semaphore = Arc::clone(<span class="kw-2">&amp;</span>semaphore);
+<a href=#892 id=892 data-nosnippet>892</a>        <span class="kw">let </span>config = Arc::clone(config);
+<a href=#893 id=893 data-nosnippet>893</a>        <span class="kw">let </span>connection = connection.clone();
+<a href=#894 id=894 data-nosnippet>894</a>        <span class="kw">let </span>parent_span = parent_span.clone();
+<a href=#895 id=895 data-nosnippet>895</a>        <span class="kw">let </span>fs_root = fs_root.to_string();
+<a href=#896 id=896 data-nosnippet>896</a>        join_set.spawn(<span class="kw">async move </span>{
+<a href=#897 id=897 data-nosnippet>897</a>            <span class="kw">let </span>_permit = semaphore
+<a href=#898 id=898 data-nosnippet>898</a>                .acquire()
+<a href=#899 id=899 data-nosnippet>899</a>                .<span class="kw">await
+<a href=#900 id=900 data-nosnippet>900</a>                </span>.expect(<span class="string">"semaphore closed unexpectedly"</span>);
+<a href=#901 id=901 data-nosnippet>901</a>            <span class="kw">let </span>unit_collect_start = Instant::now();
+<a href=#902 id=902 data-nosnippet>902</a>            <span class="comment">// Without `state_stats` few units need a fetch, and a span for each of the
+<a href=#903 id=903 data-nosnippet>903</a>            // hundreds a host has would bury the ones that do.
+<a href=#904 id=904 data-nosnippet>904</a>            </span><span class="kw">let </span>span = <span class="kw">if </span>needs_dbus_fetch(<span class="kw-2">&amp;</span>unit, <span class="kw-2">&amp;</span>config) {
+<a href=#905 id=905 data-nosnippet>905</a>                <span class="macro">tracing::debug_span!</span>(parent: <span class="kw-2">&amp;</span>parent_span, <span class="string">"unit_collect"</span>, unit = %unit.name)
+<a href=#906 id=906 data-nosnippet>906</a>            } <span class="kw">else </span>{
+<a href=#907 id=907 data-nosnippet>907</a>                tracing::Span::none()
+<a href=#908 id=908 data-nosnippet>908</a>            };
+<a href=#909 id=909 data-nosnippet>909</a>            <span class="kw">let </span><span class="kw-2">mut </span>outcome = <span class="kw">async </span>{
+<a href=#910 id=910 data-nosnippet>910</a>                <span class="kw">let </span><span class="kw-2">mut </span>outcome = PerUnitOutcome {
+<a href=#911 id=911 data-nosnippet>911</a>                    unit_name: unit.name.clone(),
+<a href=#912 id=912 data-nosnippet>912</a>                    ..Default::default()
+<a href=#913 id=913 data-nosnippet>913</a>                };
+<a href=#914 id=914 data-nosnippet>914</a>
+<a href=#915 id=915 data-nosnippet>915</a>                <span class="comment">// Collect per unit state stats - ActiveState + LoadState.
+<a href=#916 id=916 data-nosnippet>916</a>                // Not collecting SubState (yet). A D-Bus error on one unit
+<a href=#917 id=917 data-nosnippet>917</a>                // is logged and skipped rather than aborting the whole
+<a href=#918 id=918 data-nosnippet>918</a>                // collection cycle for every other unit.
+<a href=#919 id=919 data-nosnippet>919</a>                </span><span class="kw">if </span>config.units.state_stats {
+<a href=#920 id=920 data-nosnippet>920</a>                    <span class="kw">match </span>parse_state(<span class="kw-2">&amp;</span>unit, <span class="kw-2">&amp;</span>config.units, <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>connection)).<span class="kw">await </span>{
+<a href=#921 id=921 data-nosnippet>921</a>                        <span class="prelude-val">Ok</span>((did_fetch, entry)) =&gt; {
+<a href=#922 id=922 data-nosnippet>922</a>                            outcome.state_dbus_fetch = did_fetch;
+<a href=#923 id=923 data-nosnippet>923</a>                            outcome.unit_states_entry = entry;
+<a href=#924 id=924 data-nosnippet>924</a>                        }
+<a href=#925 id=925 data-nosnippet>925</a>                        <span class="prelude-val">Err</span>(err) =&gt; {
+<a href=#926 id=926 data-nosnippet>926</a>                            <span class="macro">error!</span>(<span class="string">"Unable to get state for {}: {:?}"</span>, unit.name, err);
+<a href=#927 id=927 data-nosnippet>927</a>                        }
+<a href=#928 id=928 data-nosnippet>928</a>                    }
+<a href=#929 id=929 data-nosnippet>929</a>                }
+<a href=#930 id=930 data-nosnippet>930</a>
+<a href=#931 id=931 data-nosnippet>931</a>                <span class="comment">// Collect service stats
+<a href=#932 id=932 data-nosnippet>932</a>                </span><span class="kw">if </span>name_is_listed(<span class="kw-2">&amp;</span>unit.name, <span class="kw-2">&amp;</span>config.services) {
+<a href=#933 id=933 data-nosnippet>933</a>                    <span class="macro">debug!</span>(<span class="string">"Collecting service stats for {:?}"</span>, <span class="kw-2">&amp;</span>unit);
+<a href=#934 id=934 data-nosnippet>934</a>                    <span class="kw">match </span>parse_service(
+<a href=#935 id=935 data-nosnippet>935</a>                        <span class="kw-2">&amp;</span>connection,
+<a href=#936 id=936 data-nosnippet>936</a>                        <span class="kw-2">&amp;</span>unit.name,
+<a href=#937 id=937 data-nosnippet>937</a>                        <span class="kw-2">&amp;</span>unit.unit_object_path,
+<a href=#938 id=938 data-nosnippet>938</a>                        <span class="kw-2">&amp;</span>fs_root,
+<a href=#939 id=939 data-nosnippet>939</a>                        host_memory,
+<a href=#940 id=940 data-nosnippet>940</a>                    )
+<a href=#941 id=941 data-nosnippet>941</a>                    .<span class="kw">await
+<a href=#942 id=942 data-nosnippet>942</a>                    </span>{
+<a href=#943 id=943 data-nosnippet>943</a>                        <span class="prelude-val">Ok</span>(service_stats) =&gt; outcome.service_stats_entry = <span class="prelude-val">Some</span>(service_stats),
+<a href=#944 id=944 data-nosnippet>944</a>                        <span class="prelude-val">Err</span>(err) =&gt; <span class="macro">error!</span>(
+<a href=#945 id=945 data-nosnippet>945</a>                            <span class="string">"Unable to get service stats for {} {}: {:#?}"</span>,
+<a href=#946 id=946 data-nosnippet>946</a>                            <span class="kw-2">&amp;</span>unit.name, <span class="kw-2">&amp;</span>unit.unit_object_path, err
+<a href=#947 id=947 data-nosnippet>947</a>                        ),
+<a href=#948 id=948 data-nosnippet>948</a>                    }
+<a href=#949 id=949 data-nosnippet>949</a>                }
+<a href=#950 id=950 data-nosnippet>950</a>
+<a href=#951 id=951 data-nosnippet>951</a>                <span class="comment">// Collect timer stats
+<a href=#952 id=952 data-nosnippet>952</a>                </span><span class="kw">if </span>wants_timer_stats(<span class="kw-2">&amp;</span>unit, <span class="kw-2">&amp;</span>config.timers) {
+<a href=#953 id=953 data-nosnippet>953</a>                    <span class="kw">match </span><span class="kw">crate</span>::timer::collect_timer_stats(<span class="kw-2">&amp;</span>connection, <span class="kw-2">&amp;</span>unit).<span class="kw">await </span>{
+<a href=#954 id=954 data-nosnippet>954</a>                        <span class="prelude-val">Ok</span>(ts) =&gt; outcome.timer_stats_entry = <span class="prelude-val">Some</span>(ts),
+<a href=#955 id=955 data-nosnippet>955</a>                        <span class="prelude-val">Err</span>(err) =&gt; <span class="macro">error!</span>(<span class="string">"Failed to get {} stats: {:#?}"</span>, <span class="kw-2">&amp;</span>unit.name, err),
+<a href=#956 id=956 data-nosnippet>956</a>                    }
+<a href=#957 id=957 data-nosnippet>957</a>                }
+<a href=#958 id=958 data-nosnippet>958</a>
+<a href=#959 id=959 data-nosnippet>959</a>                outcome
+<a href=#960 id=960 data-nosnippet>960</a>            }
+<a href=#961 id=961 data-nosnippet>961</a>            .instrument(span)
+<a href=#962 id=962 data-nosnippet>962</a>            .<span class="kw">await</span>;
+<a href=#963 id=963 data-nosnippet>963</a>
+<a href=#964 id=964 data-nosnippet>964</a>            outcome.duration_ms = unit_collect_start.elapsed().as_secs_f64() * <span class="number">1000.0</span>;
+<a href=#965 id=965 data-nosnippet>965</a>            outcome
+<a href=#966 id=966 data-nosnippet>966</a>        });
+<a href=#967 id=967 data-nosnippet>967</a>    }
+<a href=#968 id=968 data-nosnippet>968</a>
+<a href=#969 id=969 data-nosnippet>969</a>    <span class="kw">let </span><span class="kw-2">mut </span>slowest_units: Vec&lt;(String, f64)&gt; = Vec::new();
+<a href=#970 id=970 data-nosnippet>970</a>    <span class="kw">while let </span><span class="prelude-val">Some</span>(res) = join_set.join_next().<span class="kw">await </span>{
+<a href=#971 id=971 data-nosnippet>971</a>        <span class="kw">let </span>outcome = <span class="kw">match </span>res {
+<a href=#972 id=972 data-nosnippet>972</a>            <span class="prelude-val">Ok</span>(outcome) =&gt; outcome,
+<a href=#973 id=973 data-nosnippet>973</a>            <span class="prelude-val">Err</span>(err) =&gt; {
+<a href=#974 id=974 data-nosnippet>974</a>                <span class="macro">error!</span>(<span class="string">"Per-unit collection task failed to join: {:?}"</span>, err);
+<a href=#975 id=975 data-nosnippet>975</a>                <span class="kw">continue</span>;
+<a href=#976 id=976 data-nosnippet>976</a>            }
+<a href=#977 id=977 data-nosnippet>977</a>        };
+<a href=#978 id=978 data-nosnippet>978</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(entry) = outcome.unit_states_entry {
+<a href=#979 id=979 data-nosnippet>979</a>            stats.unit_states.insert(outcome.unit_name.clone(), entry);
+<a href=#980 id=980 data-nosnippet>980</a>        }
+<a href=#981 id=981 data-nosnippet>981</a>        <span class="kw">if </span>outcome.state_dbus_fetch {
+<a href=#982 id=982 data-nosnippet>982</a>            state_dbus_fetches += <span class="number">1</span>;
+<a href=#983 id=983 data-nosnippet>983</a>        }
+<a href=#984 id=984 data-nosnippet>984</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(service_stats) = outcome.service_stats_entry {
+<a href=#985 id=985 data-nosnippet>985</a>            stats
+<a href=#986 id=986 data-nosnippet>986</a>                .service_stats
+<a href=#987 id=987 data-nosnippet>987</a>                .insert(outcome.unit_name.clone(), service_stats);
+<a href=#988 id=988 data-nosnippet>988</a>            service_dbus_fetches += <span class="number">1</span>;
+<a href=#989 id=989 data-nosnippet>989</a>        }
+<a href=#990 id=990 data-nosnippet>990</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(ts) = outcome.timer_stats_entry {
+<a href=#991 id=991 data-nosnippet>991</a>            <span class="kw">if </span>ts.persistent {
+<a href=#992 id=992 data-nosnippet>992</a>                stats.timer_persistent_units += <span class="number">1</span>;
+<a href=#993 id=993 data-nosnippet>993</a>            }
+<a href=#994 id=994 data-nosnippet>994</a>            <span class="kw">if </span>ts.remain_after_elapse {
+<a href=#995 id=995 data-nosnippet>995</a>                stats.timer_remain_after_elapse += <span class="number">1</span>;
+<a href=#996 id=996 data-nosnippet>996</a>            }
+<a href=#997 id=997 data-nosnippet>997</a>            stats.timer_stats.insert(outcome.unit_name.clone(), ts);
+<a href=#998 id=998 data-nosnippet>998</a>            timer_dbus_fetches += <span class="number">1</span>;
+<a href=#999 id=999 data-nosnippet>999</a>        }
+<a href=#1000 id=1000 data-nosnippet>1000</a>        <span class="kw">if </span>config.units.slowest_units_count &gt; <span class="number">0 </span>{
+<a href=#1001 id=1001 data-nosnippet>1001</a>            slowest_units.push((outcome.unit_name, outcome.duration_ms));
+<a href=#1002 id=1002 data-nosnippet>1002</a>        }
+<a href=#1003 id=1003 data-nosnippet>1003</a>    }
+<a href=#1004 id=1004 data-nosnippet>1004</a>
+<a href=#1005 id=1005 data-nosnippet>1005</a>    <span class="kw">if </span>config.units.slowest_units_count &gt; <span class="number">0 </span>{
+<a href=#1006 id=1006 data-nosnippet>1006</a>        slowest_units.sort_by(|a, b| b.<span class="number">1</span>.partial_cmp(<span class="kw-2">&amp;</span>a.<span class="number">1</span>).unwrap_or(std::cmp::Ordering::Equal));
+<a href=#1007 id=1007 data-nosnippet>1007</a>        slowest_units.truncate(config.units.slowest_units_count <span class="kw">as </span>usize);
+<a href=#1008 id=1008 data-nosnippet>1008</a>        stats.collection_timings.slowest_units = slowest_units;
+<a href=#1009 id=1009 data-nosnippet>1009</a>    }
+<a href=#1010 id=1010 data-nosnippet>1010</a>
+<a href=#1011 id=1011 data-nosnippet>1011</a>    <span class="kw">let </span>per_unit_loop_elapsed = per_unit_loop_start.elapsed();
+<a href=#1012 id=1012 data-nosnippet>1012</a>    stats.collection_timings.per_unit_loop_ms = per_unit_loop_elapsed.as_secs_f64() * <span class="number">1000.0</span>;
+<a href=#1013 id=1013 data-nosnippet>1013</a>    stats.collection_timings.state_dbus_fetches = state_dbus_fetches;
+<a href=#1014 id=1014 data-nosnippet>1014</a>    stats.collection_timings.service_dbus_fetches = service_dbus_fetches;
+<a href=#1015 id=1015 data-nosnippet>1015</a>    stats.collection_timings.timer_dbus_fetches = timer_dbus_fetches;
+<a href=#1016 id=1016 data-nosnippet>1016</a>
+<a href=#1017 id=1017 data-nosnippet>1017</a>    <span class="macro">debug!</span>(<span class="string">"unit stats: {:?}"</span>, stats);
+<a href=#1018 id=1018 data-nosnippet>1018</a>    <span class="prelude-val">Ok</span>(stats)
+<a href=#1019 id=1019 data-nosnippet>1019</a>}
+<a href=#1020 id=1020 data-nosnippet>1020</a>
+<a href=#1021 id=1021 data-nosnippet>1021</a><span class="doccomment">/// Async wrapper that can update unit stats when passed a locked struct.
+<a href=#1022 id=1022 data-nosnippet>1022</a>/// `fs_root` is prepended to filesystem paths for unit file stats —
+<a href=#1023 id=1023 data-nosnippet>1023</a>/// empty string for the host, `/proc/&lt;pid&gt;/root` for containers.
+<a href=#1024 id=1024 data-nosnippet>1024</a>///
+<a href=#1025 id=1025 data-nosnippet>1025</a>/// The whole (potentially hundreds-of-D-Bus-calls) collection runs before the
+<a href=#1026 id=1026 data-nosnippet>1026</a>/// write lock is taken, not while holding it: `locked_machine_stats` is
+<a href=#1027 id=1027 data-nosnippet>1027</a>/// shared by every collector, so holding it across the entire per-unit loop
+<a href=#1028 id=1028 data-nosnippet>1028</a>/// would block every other collector's own (often much quicker) write until
+<a href=#1029 id=1029 data-nosnippet>1029</a>/// this collection finished.
+<a href=#1030 id=1030 data-nosnippet>1030</a></span><span class="kw">pub async fn </span>update_unit_stats(
+<a href=#1031 id=1031 data-nosnippet>1031</a>    config: Arc&lt;<span class="kw">crate</span>::config::Config&gt;,
+<a href=#1032 id=1032 data-nosnippet>1032</a>    connection: zbus::Connection,
+<a href=#1033 id=1033 data-nosnippet>1033</a>    locked_machine_stats: Arc&lt;RwLock&lt;MachineStats&gt;&gt;,
+<a href=#1034 id=1034 data-nosnippet>1034</a>    fs_root: String,
+<a href=#1035 id=1035 data-nosnippet>1035</a>) -&gt; anyhow::Result&lt;()&gt; {
+<a href=#1036 id=1036 data-nosnippet>1036</a>    <span class="kw">let </span>units_stats = parse_unit_state(<span class="kw-2">&amp;</span>config, <span class="kw-2">&amp;</span>connection, <span class="kw-2">&amp;</span>fs_root).<span class="kw">await</span>;
+<a href=#1037 id=1037 data-nosnippet>1037</a>    <span class="kw">let </span><span class="kw-2">mut </span>machine_stats = locked_machine_stats.write().<span class="kw">await</span>;
+<a href=#1038 id=1038 data-nosnippet>1038</a>    <span class="kw">match </span>units_stats {
+<a href=#1039 id=1039 data-nosnippet>1039</a>        <span class="prelude-val">Ok</span>(units_stats) =&gt; machine_stats.units = units_stats,
+<a href=#1040 id=1040 data-nosnippet>1040</a>        <span class="prelude-val">Err</span>(err) =&gt; <span class="macro">error!</span>(<span class="string">"units stats failed: {:?}"</span>, err),
+<a href=#1041 id=1041 data-nosnippet>1041</a>    }
+<a href=#1042 id=1042 data-nosnippet>1042</a>    <span class="prelude-val">Ok</span>(())
+<a href=#1043 id=1043 data-nosnippet>1043</a>}
+<a href=#1044 id=1044 data-nosnippet>1044</a>
+<a href=#1045 id=1045 data-nosnippet>1045</a><span class="attr">#[cfg(test)]
+<a href=#1046 id=1046 data-nosnippet>1046</a></span><span class="kw">mod </span>tests {
+<a href=#1047 id=1047 data-nosnippet>1047</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#1048 id=1048 data-nosnippet>1048</a>    <span class="kw">use </span>std::collections::HashSet;
+<a href=#1049 id=1049 data-nosnippet>1049</a>    <span class="kw">use </span>strum::IntoEnumIterator;
+<a href=#1050 id=1050 data-nosnippet>1050</a>
+<a href=#1051 id=1051 data-nosnippet>1051</a>    <span class="kw">fn </span>get_unit_file() -&gt; ListedUnit {
+<a href=#1052 id=1052 data-nosnippet>1052</a>        ListedUnit {
+<a href=#1053 id=1053 data-nosnippet>1053</a>            name: String::from(<span class="string">"apport-autoreport.timer"</span>),
+<a href=#1054 id=1054 data-nosnippet>1054</a>            description: String::from(
+<a href=#1055 id=1055 data-nosnippet>1055</a>                <span class="string">"Process error reports when automatic reporting is enabled (timer based)"</span>,
+<a href=#1056 id=1056 data-nosnippet>1056</a>            ),
+<a href=#1057 id=1057 data-nosnippet>1057</a>            load_state: String::from(<span class="string">"loaded"</span>),
+<a href=#1058 id=1058 data-nosnippet>1058</a>            active_state: String::from(<span class="string">"inactive"</span>),
+<a href=#1059 id=1059 data-nosnippet>1059</a>            sub_state: String::from(<span class="string">"dead"</span>),
+<a href=#1060 id=1060 data-nosnippet>1060</a>            follow_unit: String::from(<span class="string">""</span>),
+<a href=#1061 id=1061 data-nosnippet>1061</a>            unit_object_path: ObjectPath::try_from(
+<a href=#1062 id=1062 data-nosnippet>1062</a>                <span class="string">"/org/freedesktop/systemd1/unit/apport_2dautoreport_2etimer"</span>,
+<a href=#1063 id=1063 data-nosnippet>1063</a>            )
+<a href=#1064 id=1064 data-nosnippet>1064</a>            .expect(<span class="string">"Unable to make an object path"</span>)
+<a href=#1065 id=1065 data-nosnippet>1065</a>            .into(),
+<a href=#1066 id=1066 data-nosnippet>1066</a>            job_id: <span class="number">0</span>,
+<a href=#1067 id=1067 data-nosnippet>1067</a>            job_type: String::from(<span class="string">""</span>),
+<a href=#1068 id=1068 data-nosnippet>1068</a>            job_object_path: ObjectPath::try_from(<span class="string">"/"</span>).unwrap().into(),
+<a href=#1069 id=1069 data-nosnippet>1069</a>        }
+<a href=#1070 id=1070 data-nosnippet>1070</a>    }
+<a href=#1071 id=1071 data-nosnippet>1071</a>
+<a href=#1072 id=1072 data-nosnippet>1072</a>    <span class="attr">#[tokio::test]
+<a href=#1073 id=1073 data-nosnippet>1073</a>    </span><span class="kw">async fn </span>test_state_parse() -&gt; <span class="prelude-ty">Result</span>&lt;(), MonitordUnitsError&gt; {
+<a href=#1074 id=1074 data-nosnippet>1074</a>        <span class="kw">let </span>test_unit_name = String::from(<span class="string">"apport-autoreport.timer"</span>);
+<a href=#1075 id=1075 data-nosnippet>1075</a>        <span class="kw">let </span>expected_stats = SystemdUnitStats {
+<a href=#1076 id=1076 data-nosnippet>1076</a>            activating_units: <span class="number">0</span>,
+<a href=#1077 id=1077 data-nosnippet>1077</a>            active_units: <span class="number">0</span>,
+<a href=#1078 id=1078 data-nosnippet>1078</a>            automount_units: <span class="number">0</span>,
+<a href=#1079 id=1079 data-nosnippet>1079</a>            device_units: <span class="number">0</span>,
+<a href=#1080 id=1080 data-nosnippet>1080</a>            failed_units: <span class="number">0</span>,
+<a href=#1081 id=1081 data-nosnippet>1081</a>            inactive_units: <span class="number">0</span>,
+<a href=#1082 id=1082 data-nosnippet>1082</a>            jobs_queued: <span class="number">0</span>,
+<a href=#1083 id=1083 data-nosnippet>1083</a>            loaded_units: <span class="number">0</span>,
+<a href=#1084 id=1084 data-nosnippet>1084</a>            masked_units: <span class="number">0</span>,
+<a href=#1085 id=1085 data-nosnippet>1085</a>            mount_units: <span class="number">0</span>,
+<a href=#1086 id=1086 data-nosnippet>1086</a>            not_found_units: <span class="number">0</span>,
+<a href=#1087 id=1087 data-nosnippet>1087</a>            path_units: <span class="number">0</span>,
+<a href=#1088 id=1088 data-nosnippet>1088</a>            scope_units: <span class="number">0</span>,
+<a href=#1089 id=1089 data-nosnippet>1089</a>            service_units: <span class="number">0</span>,
+<a href=#1090 id=1090 data-nosnippet>1090</a>            slice_units: <span class="number">0</span>,
+<a href=#1091 id=1091 data-nosnippet>1091</a>            socket_units: <span class="number">0</span>,
+<a href=#1092 id=1092 data-nosnippet>1092</a>            target_units: <span class="number">0</span>,
+<a href=#1093 id=1093 data-nosnippet>1093</a>            timer_units: <span class="number">0</span>,
+<a href=#1094 id=1094 data-nosnippet>1094</a>            timer_persistent_units: <span class="number">0</span>,
+<a href=#1095 id=1095 data-nosnippet>1095</a>            timer_remain_after_elapse: <span class="number">0</span>,
+<a href=#1096 id=1096 data-nosnippet>1096</a>            total_units: <span class="number">0</span>,
+<a href=#1097 id=1097 data-nosnippet>1097</a>            unit_files: UnitFilesStats::default(),
+<a href=#1098 id=1098 data-nosnippet>1098</a>            service_stats: HashMap::new(),
+<a href=#1099 id=1099 data-nosnippet>1099</a>            timer_stats: HashMap::new(),
+<a href=#1100 id=1100 data-nosnippet>1100</a>            unit_states: HashMap::from([(
+<a href=#1101 id=1101 data-nosnippet>1101</a>                test_unit_name.clone(),
+<a href=#1102 id=1102 data-nosnippet>1102</a>                UnitStates {
+<a href=#1103 id=1103 data-nosnippet>1103</a>                    active_state: SystemdUnitActiveState::inactive,
+<a href=#1104 id=1104 data-nosnippet>1104</a>                    load_state: SystemdUnitLoadState::loaded,
+<a href=#1105 id=1105 data-nosnippet>1105</a>                    unhealthy: <span class="bool-val">true</span>,
+<a href=#1106 id=1106 data-nosnippet>1106</a>                    time_in_state_usecs: <span class="prelude-val">None</span>,
+<a href=#1107 id=1107 data-nosnippet>1107</a>                },
+<a href=#1108 id=1108 data-nosnippet>1108</a>            )]),
+<a href=#1109 id=1109 data-nosnippet>1109</a>            collection_timings: UnitsCollectionTimings::default(),
+<a href=#1110 id=1110 data-nosnippet>1110</a>        };
+<a href=#1111 id=1111 data-nosnippet>1111</a>        <span class="kw">let </span><span class="kw-2">mut </span>stats = SystemdUnitStats::default();
+<a href=#1112 id=1112 data-nosnippet>1112</a>        <span class="kw">let </span>systemd_unit = get_unit_file();
+<a href=#1113 id=1113 data-nosnippet>1113</a>        <span class="kw">let </span><span class="kw-2">mut </span>config = <span class="kw">crate</span>::config::UnitsConfig::default();
+<a href=#1114 id=1114 data-nosnippet>1114</a>
+<a href=#1115 id=1115 data-nosnippet>1115</a>        <span class="comment">// Test no allow list or blocklist; with connection: None, parse_state
+<a href=#1116 id=1116 data-nosnippet>1116</a>        // takes the no-op path inside get_time_in_state and returns false.
+<a href=#1117 id=1117 data-nosnippet>1117</a>        </span><span class="kw">let </span>(did_fetch, entry) = parse_state(<span class="kw-2">&amp;</span>systemd_unit, <span class="kw-2">&amp;</span>config, <span class="prelude-val">None</span>).<span class="kw">await</span><span class="question-mark">?</span>;
+<a href=#1118 id=1118 data-nosnippet>1118</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(entry) = entry {
+<a href=#1119 id=1119 data-nosnippet>1119</a>            stats.unit_states.insert(systemd_unit.name.clone(), entry);
+<a href=#1120 id=1120 data-nosnippet>1120</a>        }
+<a href=#1121 id=1121 data-nosnippet>1121</a>        <span class="macro">assert_eq!</span>(expected_stats, stats);
+<a href=#1122 id=1122 data-nosnippet>1122</a>        <span class="macro">assert!</span>(!did_fetch);
 <a href=#1123 id=1123 data-nosnippet>1123</a>
-<a href=#1124 id=1124 data-nosnippet>1124</a>        <span class="kw">let </span><span class="kw-2">mut </span>service = get_unit_file();
-<a href=#1125 id=1125 data-nosnippet>1125</a>        service.name = <span class="string">"apport-autoreport.service"</span>.to_string();
-<a href=#1126 id=1126 data-nosnippet>1126</a>        <span class="macro">assert!</span>(!wants_timer_stats(<span class="kw-2">&amp;</span>service, <span class="kw-2">&amp;</span>config));
-<a href=#1127 id=1127 data-nosnippet>1127</a>
-<a href=#1128 id=1128 data-nosnippet>1128</a>        config.blocklist = HashSet::from([timer.name.clone()]);
-<a href=#1129 id=1129 data-nosnippet>1129</a>        <span class="macro">assert!</span>(!wants_timer_stats(<span class="kw-2">&amp;</span>timer, <span class="kw-2">&amp;</span>config));
-<a href=#1130 id=1130 data-nosnippet>1130</a>        config.blocklist.clear();
-<a href=#1131 id=1131 data-nosnippet>1131</a>        config.enabled = <span class="bool-val">false</span>;
-<a href=#1132 id=1132 data-nosnippet>1132</a>        <span class="macro">assert!</span>(!wants_timer_stats(<span class="kw-2">&amp;</span>timer, <span class="kw-2">&amp;</span>config));
-<a href=#1133 id=1133 data-nosnippet>1133</a>    }
-<a href=#1134 id=1134 data-nosnippet>1134</a>
-<a href=#1135 id=1135 data-nosnippet>1135</a>    <span class="attr">#[test]
-<a href=#1136 id=1136 data-nosnippet>1136</a>    </span><span class="kw">fn </span>test_compute_time_in_state() {
-<a href=#1137 id=1137 data-nosnippet>1137</a>        <span class="comment">// Normal case: elapsed since the recorded change.
-<a href=#1138 id=1138 data-nosnippet>1138</a>        </span><span class="macro">assert_eq!</span>(
-<a href=#1139 id=1139 data-nosnippet>1139</a>            compute_time_in_state(<span class="number">1_700_000_010_000_000</span>, <span class="number">1_700_000_000_000_000</span>),
-<a href=#1140 id=1140 data-nosnippet>1140</a>            <span class="prelude-val">Some</span>(<span class="number">10_000_000</span>)
-<a href=#1141 id=1141 data-nosnippet>1141</a>        );
-<a href=#1142 id=1142 data-nosnippet>1142</a>        <span class="comment">// Zero timestamp (never changed, or failed lookup zeroed by the
-<a href=#1143 id=1143 data-nosnippet>1143</a>        // caller): unknown rather than a bogus huge elapsed time.
-<a href=#1144 id=1144 data-nosnippet>1144</a>        </span><span class="macro">assert_eq!</span>(compute_time_in_state(<span class="number">1_700_000_010_000_000</span>, <span class="number">0</span>), <span class="prelude-val">None</span>);
-<a href=#1145 id=1145 data-nosnippet>1145</a>        <span class="comment">// Future timestamp (clock skew): saturates to 0 instead of underflowing.
-<a href=#1146 id=1146 data-nosnippet>1146</a>        </span><span class="macro">assert_eq!</span>(compute_time_in_state(<span class="number">100</span>, <span class="number">200</span>), <span class="prelude-val">Some</span>(<span class="number">0</span>));
-<a href=#1147 id=1147 data-nosnippet>1147</a>    }
-<a href=#1148 id=1148 data-nosnippet>1148</a>
-<a href=#1149 id=1149 data-nosnippet>1149</a>    <span class="attr">#[test]
-<a href=#1150 id=1150 data-nosnippet>1150</a>    </span><span class="kw">fn </span>test_unit_parse() {
-<a href=#1151 id=1151 data-nosnippet>1151</a>        <span class="kw">let </span>expected_stats = SystemdUnitStats {
-<a href=#1152 id=1152 data-nosnippet>1152</a>            activating_units: <span class="number">0</span>,
-<a href=#1153 id=1153 data-nosnippet>1153</a>            active_units: <span class="number">0</span>,
-<a href=#1154 id=1154 data-nosnippet>1154</a>            automount_units: <span class="number">0</span>,
-<a href=#1155 id=1155 data-nosnippet>1155</a>            device_units: <span class="number">0</span>,
-<a href=#1156 id=1156 data-nosnippet>1156</a>            failed_units: <span class="number">0</span>,
-<a href=#1157 id=1157 data-nosnippet>1157</a>            inactive_units: <span class="number">1</span>,
-<a href=#1158 id=1158 data-nosnippet>1158</a>            jobs_queued: <span class="number">0</span>,
-<a href=#1159 id=1159 data-nosnippet>1159</a>            loaded_units: <span class="number">1</span>,
-<a href=#1160 id=1160 data-nosnippet>1160</a>            masked_units: <span class="number">0</span>,
-<a href=#1161 id=1161 data-nosnippet>1161</a>            mount_units: <span class="number">0</span>,
-<a href=#1162 id=1162 data-nosnippet>1162</a>            not_found_units: <span class="number">0</span>,
-<a href=#1163 id=1163 data-nosnippet>1163</a>            path_units: <span class="number">0</span>,
-<a href=#1164 id=1164 data-nosnippet>1164</a>            scope_units: <span class="number">0</span>,
-<a href=#1165 id=1165 data-nosnippet>1165</a>            service_units: <span class="number">0</span>,
-<a href=#1166 id=1166 data-nosnippet>1166</a>            slice_units: <span class="number">0</span>,
-<a href=#1167 id=1167 data-nosnippet>1167</a>            socket_units: <span class="number">0</span>,
-<a href=#1168 id=1168 data-nosnippet>1168</a>            target_units: <span class="number">0</span>,
-<a href=#1169 id=1169 data-nosnippet>1169</a>            timer_units: <span class="number">1</span>,
-<a href=#1170 id=1170 data-nosnippet>1170</a>            timer_persistent_units: <span class="number">0</span>,
-<a href=#1171 id=1171 data-nosnippet>1171</a>            timer_remain_after_elapse: <span class="number">0</span>,
-<a href=#1172 id=1172 data-nosnippet>1172</a>            total_units: <span class="number">0</span>,
-<a href=#1173 id=1173 data-nosnippet>1173</a>            unit_files: UnitFilesStats::default(),
-<a href=#1174 id=1174 data-nosnippet>1174</a>            service_stats: HashMap::new(),
-<a href=#1175 id=1175 data-nosnippet>1175</a>            timer_stats: HashMap::new(),
-<a href=#1176 id=1176 data-nosnippet>1176</a>            unit_states: HashMap::new(),
-<a href=#1177 id=1177 data-nosnippet>1177</a>            collection_timings: UnitsCollectionTimings::default(),
-<a href=#1178 id=1178 data-nosnippet>1178</a>        };
-<a href=#1179 id=1179 data-nosnippet>1179</a>        <span class="kw">let </span><span class="kw-2">mut </span>stats = SystemdUnitStats::default();
-<a href=#1180 id=1180 data-nosnippet>1180</a>        <span class="kw">let </span>systemd_unit = get_unit_file();
-<a href=#1181 id=1181 data-nosnippet>1181</a>        parse_unit(<span class="kw-2">&amp;mut </span>stats, <span class="kw-2">&amp;</span>systemd_unit);
-<a href=#1182 id=1182 data-nosnippet>1182</a>        <span class="macro">assert_eq!</span>(expected_stats, stats);
-<a href=#1183 id=1183 data-nosnippet>1183</a>    }
-<a href=#1184 id=1184 data-nosnippet>1184</a>
-<a href=#1185 id=1185 data-nosnippet>1185</a>    <span class="attr">#[test]
-<a href=#1186 id=1186 data-nosnippet>1186</a>    </span><span class="kw">fn </span>test_unit_parse_activating() {
-<a href=#1187 id=1187 data-nosnippet>1187</a>        <span class="kw">let </span><span class="kw-2">mut </span>activating_unit = get_unit_file();
-<a href=#1188 id=1188 data-nosnippet>1188</a>        activating_unit.active_state = String::from(<span class="string">"activating"</span>);
-<a href=#1189 id=1189 data-nosnippet>1189</a>        <span class="kw">let </span><span class="kw-2">mut </span>stats = SystemdUnitStats::default();
-<a href=#1190 id=1190 data-nosnippet>1190</a>        parse_unit(<span class="kw-2">&amp;mut </span>stats, <span class="kw-2">&amp;</span>activating_unit);
-<a href=#1191 id=1191 data-nosnippet>1191</a>        <span class="macro">assert_eq!</span>(stats.activating_units, <span class="number">1</span>);
-<a href=#1192 id=1192 data-nosnippet>1192</a>        <span class="macro">assert_eq!</span>(stats.active_units, <span class="number">0</span>);
-<a href=#1193 id=1193 data-nosnippet>1193</a>        <span class="macro">assert_eq!</span>(stats.inactive_units, <span class="number">0</span>);
-<a href=#1194 id=1194 data-nosnippet>1194</a>    }
+<a href=#1124 id=1124 data-nosnippet>1124</a>        <span class="comment">// Create an allow list
+<a href=#1125 id=1125 data-nosnippet>1125</a>        </span>config.state_stats_allowlist = HashSet::from([test_unit_name.to_uppercase()]);
+<a href=#1126 id=1126 data-nosnippet>1126</a>
+<a href=#1127 id=1127 data-nosnippet>1127</a>        <span class="comment">// test no blocklist and only allow list - Should equal the same as no lists above
+<a href=#1128 id=1128 data-nosnippet>1128</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>allowlist_stats = SystemdUnitStats::default();
+<a href=#1129 id=1129 data-nosnippet>1129</a>        <span class="kw">let </span>(did_fetch, entry) = parse_state(<span class="kw-2">&amp;</span>systemd_unit, <span class="kw-2">&amp;</span>config, <span class="prelude-val">None</span>).<span class="kw">await</span><span class="question-mark">?</span>;
+<a href=#1130 id=1130 data-nosnippet>1130</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(entry) = entry {
+<a href=#1131 id=1131 data-nosnippet>1131</a>            allowlist_stats
+<a href=#1132 id=1132 data-nosnippet>1132</a>                .unit_states
+<a href=#1133 id=1133 data-nosnippet>1133</a>                .insert(systemd_unit.name.clone(), entry);
+<a href=#1134 id=1134 data-nosnippet>1134</a>        }
+<a href=#1135 id=1135 data-nosnippet>1135</a>        <span class="macro">assert_eq!</span>(expected_stats, allowlist_stats);
+<a href=#1136 id=1136 data-nosnippet>1136</a>        <span class="macro">assert!</span>(!did_fetch);
+<a href=#1137 id=1137 data-nosnippet>1137</a>
+<a href=#1138 id=1138 data-nosnippet>1138</a>        <span class="comment">// Now add a blocklist
+<a href=#1139 id=1139 data-nosnippet>1139</a>        </span>config.state_stats_blocklist = HashSet::from([test_unit_name.to_uppercase()]);
+<a href=#1140 id=1140 data-nosnippet>1140</a>
+<a href=#1141 id=1141 data-nosnippet>1141</a>        <span class="comment">// test blocklist with allow list (show it's preferred)
+<a href=#1142 id=1142 data-nosnippet>1142</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>blocklist_stats = SystemdUnitStats::default();
+<a href=#1143 id=1143 data-nosnippet>1143</a>        <span class="kw">let </span>expected_blocklist_stats = SystemdUnitStats::default();
+<a href=#1144 id=1144 data-nosnippet>1144</a>        <span class="kw">let </span>(did_fetch, entry) = parse_state(<span class="kw-2">&amp;</span>systemd_unit, <span class="kw-2">&amp;</span>config, <span class="prelude-val">None</span>).<span class="kw">await</span><span class="question-mark">?</span>;
+<a href=#1145 id=1145 data-nosnippet>1145</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(entry) = entry {
+<a href=#1146 id=1146 data-nosnippet>1146</a>            blocklist_stats
+<a href=#1147 id=1147 data-nosnippet>1147</a>                .unit_states
+<a href=#1148 id=1148 data-nosnippet>1148</a>                .insert(systemd_unit.name.clone(), entry);
+<a href=#1149 id=1149 data-nosnippet>1149</a>        }
+<a href=#1150 id=1150 data-nosnippet>1150</a>        <span class="macro">assert_eq!</span>(expected_blocklist_stats, blocklist_stats);
+<a href=#1151 id=1151 data-nosnippet>1151</a>        <span class="comment">// Blocklist short-circuit must NOT count as a D-Bus fetch.
+<a href=#1152 id=1152 data-nosnippet>1152</a>        </span><span class="macro">assert!</span>(!did_fetch);
+<a href=#1153 id=1153 data-nosnippet>1153</a>        <span class="prelude-val">Ok</span>(())
+<a href=#1154 id=1154 data-nosnippet>1154</a>    }
+<a href=#1155 id=1155 data-nosnippet>1155</a>
+<a href=#1156 id=1156 data-nosnippet>1156</a>    <span class="attr">#[test]
+<a href=#1157 id=1157 data-nosnippet>1157</a>    </span><span class="kw">fn </span>test_wants_timer_stats() {
+<a href=#1158 id=1158 data-nosnippet>1158</a>        <span class="kw">let </span><span class="kw-2">mut </span>config = <span class="kw">crate</span>::config::TimersConfig {
+<a href=#1159 id=1159 data-nosnippet>1159</a>            enabled: <span class="bool-val">true</span>,
+<a href=#1160 id=1160 data-nosnippet>1160</a>            ..Default::default()
+<a href=#1161 id=1161 data-nosnippet>1161</a>        };
+<a href=#1162 id=1162 data-nosnippet>1162</a>        <span class="kw">let </span>timer = get_unit_file();
+<a href=#1163 id=1163 data-nosnippet>1163</a>        <span class="macro">assert!</span>(wants_timer_stats(<span class="kw-2">&amp;</span>timer, <span class="kw-2">&amp;</span>config));
+<a href=#1164 id=1164 data-nosnippet>1164</a>
+<a href=#1165 id=1165 data-nosnippet>1165</a>        <span class="kw">let </span><span class="kw-2">mut </span>masked = get_unit_file();
+<a href=#1166 id=1166 data-nosnippet>1166</a>        masked.load_state = <span class="string">"masked"</span>.to_string();
+<a href=#1167 id=1167 data-nosnippet>1167</a>        <span class="macro">assert!</span>(!wants_timer_stats(<span class="kw-2">&amp;</span>masked, <span class="kw-2">&amp;</span>config));
+<a href=#1168 id=1168 data-nosnippet>1168</a>
+<a href=#1169 id=1169 data-nosnippet>1169</a>        <span class="kw">let </span><span class="kw-2">mut </span>service = get_unit_file();
+<a href=#1170 id=1170 data-nosnippet>1170</a>        service.name = <span class="string">"apport-autoreport.service"</span>.to_string();
+<a href=#1171 id=1171 data-nosnippet>1171</a>        <span class="macro">assert!</span>(!wants_timer_stats(<span class="kw-2">&amp;</span>service, <span class="kw-2">&amp;</span>config));
+<a href=#1172 id=1172 data-nosnippet>1172</a>
+<a href=#1173 id=1173 data-nosnippet>1173</a>        config.blocklist = HashSet::from([timer.name.clone()]);
+<a href=#1174 id=1174 data-nosnippet>1174</a>        <span class="macro">assert!</span>(!wants_timer_stats(<span class="kw-2">&amp;</span>timer, <span class="kw-2">&amp;</span>config));
+<a href=#1175 id=1175 data-nosnippet>1175</a>        config.blocklist.clear();
+<a href=#1176 id=1176 data-nosnippet>1176</a>        config.enabled = <span class="bool-val">false</span>;
+<a href=#1177 id=1177 data-nosnippet>1177</a>        <span class="macro">assert!</span>(!wants_timer_stats(<span class="kw-2">&amp;</span>timer, <span class="kw-2">&amp;</span>config));
+<a href=#1178 id=1178 data-nosnippet>1178</a>    }
+<a href=#1179 id=1179 data-nosnippet>1179</a>
+<a href=#1180 id=1180 data-nosnippet>1180</a>    <span class="attr">#[test]
+<a href=#1181 id=1181 data-nosnippet>1181</a>    </span><span class="kw">fn </span>test_needs_dbus_fetch() {
+<a href=#1182 id=1182 data-nosnippet>1182</a>        <span class="kw">let </span><span class="kw-2">mut </span>config = <span class="kw">crate</span>::config::Config::default();
+<a href=#1183 id=1183 data-nosnippet>1183</a>        config.timers.enabled = <span class="bool-val">false</span>;
+<a href=#1184 id=1184 data-nosnippet>1184</a>        config.units.state_stats = <span class="bool-val">true</span>;
+<a href=#1185 id=1185 data-nosnippet>1185</a>        config.units.state_stats_time_in_state = <span class="bool-val">false</span>;
+<a href=#1186 id=1186 data-nosnippet>1186</a>        config.units.ignore_inactive_oneshot_services = <span class="bool-val">true</span>;
+<a href=#1187 id=1187 data-nosnippet>1187</a>        <span class="kw">let </span><span class="kw-2">mut </span>service = get_unit_file();
+<a href=#1188 id=1188 data-nosnippet>1188</a>        service.name = <span class="string">"foo.service"</span>.to_string();
+<a href=#1189 id=1189 data-nosnippet>1189</a>        <span class="kw">let </span>timer = get_unit_file();
+<a href=#1190 id=1190 data-nosnippet>1190</a>
+<a href=#1191 id=1191 data-nosnippet>1191</a>        <span class="macro">assert!</span>(needs_dbus_fetch(<span class="kw-2">&amp;</span>service, <span class="kw-2">&amp;</span>config), <span class="string">"may be a oneshot"</span>);
+<a href=#1192 id=1192 data-nosnippet>1192</a>        <span class="macro">assert!</span>(!needs_dbus_fetch(<span class="kw-2">&amp;</span>timer, <span class="kw-2">&amp;</span>config));
+<a href=#1193 id=1193 data-nosnippet>1193</a>        service.active_state = <span class="string">"active"</span>.to_string();
+<a href=#1194 id=1194 data-nosnippet>1194</a>        <span class="macro">assert!</span>(!needs_dbus_fetch(<span class="kw-2">&amp;</span>service, <span class="kw-2">&amp;</span>config));
 <a href=#1195 id=1195 data-nosnippet>1195</a>
-<a href=#1196 id=1196 data-nosnippet>1196</a>    <span class="attr">#[test]
-<a href=#1197 id=1197 data-nosnippet>1197</a>    </span><span class="kw">fn </span>test_iterators() {
-<a href=#1198 id=1198 data-nosnippet>1198</a>        <span class="macro">assert!</span>(SystemdUnitActiveState::iter().collect::&lt;Vec&lt;<span class="kw">_</span>&gt;&gt;().len() &gt; <span class="number">0</span>);
-<a href=#1199 id=1199 data-nosnippet>1199</a>        <span class="macro">assert!</span>(SystemdUnitLoadState::iter().collect::&lt;Vec&lt;<span class="kw">_</span>&gt;&gt;().len() &gt; <span class="number">0</span>);
-<a href=#1200 id=1200 data-nosnippet>1200</a>    }
-<a href=#1201 id=1201 data-nosnippet>1201</a>
-<a href=#1202 id=1202 data-nosnippet>1202</a>    <span class="attr">#[tokio::test]
-<a href=#1203 id=1203 data-nosnippet>1203</a>    </span><span class="kw">async fn </span>test_count_unit_files_by_type() {
-<a href=#1204 id=1204 data-nosnippet>1204</a>        <span class="kw">let </span>dir = tempfile::tempdir().expect(<span class="string">"Unable to create temp dir"</span>);
-<a href=#1205 id=1205 data-nosnippet>1205</a>        <span class="kw">let </span>path = dir.path();
-<a href=#1206 id=1206 data-nosnippet>1206</a>
-<a href=#1207 id=1207 data-nosnippet>1207</a>        std::fs::write(path.join(<span class="string">"sshd.service"</span>), <span class="string">""</span>).unwrap();
-<a href=#1208 id=1208 data-nosnippet>1208</a>        std::fs::write(path.join(<span class="string">"nginx.service"</span>), <span class="string">""</span>).unwrap();
-<a href=#1209 id=1209 data-nosnippet>1209</a>        std::fs::write(path.join(<span class="string">"boot.mount"</span>), <span class="string">""</span>).unwrap();
-<a href=#1210 id=1210 data-nosnippet>1210</a>        std::fs::write(path.join(<span class="string">"swap.swap"</span>), <span class="string">""</span>).unwrap();
-<a href=#1211 id=1211 data-nosnippet>1211</a>        std::fs::create_dir(path.join(<span class="string">"multi-user.target.wants"</span>)).unwrap();
-<a href=#1212 id=1212 data-nosnippet>1212</a>
-<a href=#1213 id=1213 data-nosnippet>1213</a>        <span class="kw">let </span>counts = count_unit_files_by_type(path.to_str().unwrap()).<span class="kw">await</span>;
-<a href=#1214 id=1214 data-nosnippet>1214</a>        <span class="macro">assert_eq!</span>(counts.get(<span class="string">"service"</span>), <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span><span class="number">2</span>));
-<a href=#1215 id=1215 data-nosnippet>1215</a>        <span class="macro">assert_eq!</span>(counts.get(<span class="string">"mount"</span>), <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span><span class="number">1</span>));
-<a href=#1216 id=1216 data-nosnippet>1216</a>        <span class="macro">assert_eq!</span>(counts.get(<span class="string">"swap"</span>), <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span><span class="number">1</span>));
-<a href=#1217 id=1217 data-nosnippet>1217</a>        <span class="macro">assert_eq!</span>(counts.get(<span class="string">"wants"</span>), <span class="prelude-val">None</span>);
-<a href=#1218 id=1218 data-nosnippet>1218</a>        <span class="macro">assert_eq!</span>(counts.len(), <span class="number">3</span>);
-<a href=#1219 id=1219 data-nosnippet>1219</a>    }
-<a href=#1220 id=1220 data-nosnippet>1220</a>
-<a href=#1221 id=1221 data-nosnippet>1221</a>    <span class="attr">#[tokio::test]
-<a href=#1222 id=1222 data-nosnippet>1222</a>    </span><span class="kw">async fn </span>test_count_unit_files_by_type_nonexistent_dir() {
-<a href=#1223 id=1223 data-nosnippet>1223</a>        <span class="kw">let </span>counts = count_unit_files_by_type(<span class="string">"/nonexistent/path"</span>).<span class="kw">await</span>;
-<a href=#1224 id=1224 data-nosnippet>1224</a>        <span class="macro">assert!</span>(counts.is_empty());
-<a href=#1225 id=1225 data-nosnippet>1225</a>    }
-<a href=#1226 id=1226 data-nosnippet>1226</a>
-<a href=#1227 id=1227 data-nosnippet>1227</a>    <span class="attr">#[tokio::test]
-<a href=#1228 id=1228 data-nosnippet>1228</a>    </span><span class="kw">async fn </span>test_collect_unit_files_stats_with_fs_root() {
-<a href=#1229 id=1229 data-nosnippet>1229</a>        <span class="kw">let </span>root = tempfile::tempdir().expect(<span class="string">"Unable to create temp dir"</span>);
-<a href=#1230 id=1230 data-nosnippet>1230</a>        <span class="kw">let </span>root_path = root.path();
-<a href=#1231 id=1231 data-nosnippet>1231</a>
-<a href=#1232 id=1232 data-nosnippet>1232</a>        <span class="kw">let </span>gen_dir = root_path.join(<span class="string">"run/systemd/generator"</span>);
-<a href=#1233 id=1233 data-nosnippet>1233</a>        std::fs::create_dir_all(<span class="kw-2">&amp;</span>gen_dir).unwrap();
-<a href=#1234 id=1234 data-nosnippet>1234</a>        std::fs::write(gen_dir.join(<span class="string">"boot.mount"</span>), <span class="string">""</span>).unwrap();
-<a href=#1235 id=1235 data-nosnippet>1235</a>        std::fs::write(gen_dir.join(<span class="string">"swap.swap"</span>), <span class="string">""</span>).unwrap();
-<a href=#1236 id=1236 data-nosnippet>1236</a>
-<a href=#1237 id=1237 data-nosnippet>1237</a>        <span class="kw">let </span>transient_dir = root_path.join(<span class="string">"run/systemd/transient"</span>);
-<a href=#1238 id=1238 data-nosnippet>1238</a>        std::fs::create_dir_all(<span class="kw-2">&amp;</span>transient_dir).unwrap();
-<a href=#1239 id=1239 data-nosnippet>1239</a>        std::fs::write(transient_dir.join(<span class="string">"run-thing.service"</span>), <span class="string">""</span>).unwrap();
-<a href=#1240 id=1240 data-nosnippet>1240</a>
-<a href=#1241 id=1241 data-nosnippet>1241</a>        <span class="kw">let </span>user_transient = root_path.join(<span class="string">"run/user/1000/systemd/transient"</span>);
-<a href=#1242 id=1242 data-nosnippet>1242</a>        std::fs::create_dir_all(<span class="kw-2">&amp;</span>user_transient).unwrap();
-<a href=#1243 id=1243 data-nosnippet>1243</a>        std::fs::write(user_transient.join(<span class="string">"app-code.scope"</span>), <span class="string">""</span>).unwrap();
-<a href=#1244 id=1244 data-nosnippet>1244</a>        std::fs::write(user_transient.join(<span class="string">"app-term.scope"</span>), <span class="string">""</span>).unwrap();
-<a href=#1245 id=1245 data-nosnippet>1245</a>
-<a href=#1246 id=1246 data-nosnippet>1246</a>        <span class="kw">let </span>stats = collect_unit_files_stats(root_path.to_str().unwrap()).<span class="kw">await</span>;
-<a href=#1247 id=1247 data-nosnippet>1247</a>        <span class="macro">assert_eq!</span>(stats.root.generated.get(<span class="string">"mount"</span>), <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span><span class="number">1</span>));
-<a href=#1248 id=1248 data-nosnippet>1248</a>        <span class="macro">assert_eq!</span>(stats.root.generated.get(<span class="string">"swap"</span>), <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span><span class="number">1</span>));
-<a href=#1249 id=1249 data-nosnippet>1249</a>        <span class="macro">assert_eq!</span>(stats.root.transient.get(<span class="string">"service"</span>), <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span><span class="number">1</span>));
-<a href=#1250 id=1250 data-nosnippet>1250</a>        <span class="macro">assert_eq!</span>(stats.user.transient.get(<span class="string">"scope"</span>), <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span><span class="number">2</span>));
-<a href=#1251 id=1251 data-nosnippet>1251</a>        <span class="macro">assert!</span>(stats.user.generated.is_empty());
-<a href=#1252 id=1252 data-nosnippet>1252</a>    }
-<a href=#1253 id=1253 data-nosnippet>1253</a>}
+<a href=#1196 id=1196 data-nosnippet>1196</a>        config.units.state_stats_time_in_state = <span class="bool-val">true</span>;
+<a href=#1197 id=1197 data-nosnippet>1197</a>        <span class="macro">assert!</span>(needs_dbus_fetch(<span class="kw-2">&amp;</span>service, <span class="kw-2">&amp;</span>config));
+<a href=#1198 id=1198 data-nosnippet>1198</a>        config.units.state_stats_blocklist = HashSet::from([service.name.clone()]);
+<a href=#1199 id=1199 data-nosnippet>1199</a>        <span class="macro">assert!</span>(!needs_dbus_fetch(<span class="kw-2">&amp;</span>service, <span class="kw-2">&amp;</span>config));
+<a href=#1200 id=1200 data-nosnippet>1200</a>        config.units.state_stats_blocklist.clear();
+<a href=#1201 id=1201 data-nosnippet>1201</a>        config.units.state_stats = <span class="bool-val">false</span>;
+<a href=#1202 id=1202 data-nosnippet>1202</a>        <span class="macro">assert!</span>(!needs_dbus_fetch(<span class="kw-2">&amp;</span>service, <span class="kw-2">&amp;</span>config));
+<a href=#1203 id=1203 data-nosnippet>1203</a>
+<a href=#1204 id=1204 data-nosnippet>1204</a>        config.services = HashSet::from([service.name.clone()]);
+<a href=#1205 id=1205 data-nosnippet>1205</a>        <span class="macro">assert!</span>(needs_dbus_fetch(<span class="kw-2">&amp;</span>service, <span class="kw-2">&amp;</span>config));
+<a href=#1206 id=1206 data-nosnippet>1206</a>        config.timers.enabled = <span class="bool-val">true</span>;
+<a href=#1207 id=1207 data-nosnippet>1207</a>        <span class="macro">assert!</span>(needs_dbus_fetch(<span class="kw-2">&amp;</span>timer, <span class="kw-2">&amp;</span>config));
+<a href=#1208 id=1208 data-nosnippet>1208</a>    }
+<a href=#1209 id=1209 data-nosnippet>1209</a>
+<a href=#1210 id=1210 data-nosnippet>1210</a>    <span class="attr">#[test]
+<a href=#1211 id=1211 data-nosnippet>1211</a>    </span><span class="kw">fn </span>test_compute_time_in_state() {
+<a href=#1212 id=1212 data-nosnippet>1212</a>        <span class="comment">// Normal case: elapsed since the recorded change.
+<a href=#1213 id=1213 data-nosnippet>1213</a>        </span><span class="macro">assert_eq!</span>(
+<a href=#1214 id=1214 data-nosnippet>1214</a>            compute_time_in_state(<span class="number">1_700_000_010_000_000</span>, <span class="number">1_700_000_000_000_000</span>),
+<a href=#1215 id=1215 data-nosnippet>1215</a>            <span class="prelude-val">Some</span>(<span class="number">10_000_000</span>)
+<a href=#1216 id=1216 data-nosnippet>1216</a>        );
+<a href=#1217 id=1217 data-nosnippet>1217</a>        <span class="comment">// Zero timestamp (never changed, or failed lookup zeroed by the
+<a href=#1218 id=1218 data-nosnippet>1218</a>        // caller): unknown rather than a bogus huge elapsed time.
+<a href=#1219 id=1219 data-nosnippet>1219</a>        </span><span class="macro">assert_eq!</span>(compute_time_in_state(<span class="number">1_700_000_010_000_000</span>, <span class="number">0</span>), <span class="prelude-val">None</span>);
+<a href=#1220 id=1220 data-nosnippet>1220</a>        <span class="comment">// Future timestamp (clock skew): saturates to 0 instead of underflowing.
+<a href=#1221 id=1221 data-nosnippet>1221</a>        </span><span class="macro">assert_eq!</span>(compute_time_in_state(<span class="number">100</span>, <span class="number">200</span>), <span class="prelude-val">Some</span>(<span class="number">0</span>));
+<a href=#1222 id=1222 data-nosnippet>1222</a>    }
+<a href=#1223 id=1223 data-nosnippet>1223</a>
+<a href=#1224 id=1224 data-nosnippet>1224</a>    <span class="attr">#[test]
+<a href=#1225 id=1225 data-nosnippet>1225</a>    </span><span class="kw">fn </span>test_unit_parse() {
+<a href=#1226 id=1226 data-nosnippet>1226</a>        <span class="kw">let </span>expected_stats = SystemdUnitStats {
+<a href=#1227 id=1227 data-nosnippet>1227</a>            activating_units: <span class="number">0</span>,
+<a href=#1228 id=1228 data-nosnippet>1228</a>            active_units: <span class="number">0</span>,
+<a href=#1229 id=1229 data-nosnippet>1229</a>            automount_units: <span class="number">0</span>,
+<a href=#1230 id=1230 data-nosnippet>1230</a>            device_units: <span class="number">0</span>,
+<a href=#1231 id=1231 data-nosnippet>1231</a>            failed_units: <span class="number">0</span>,
+<a href=#1232 id=1232 data-nosnippet>1232</a>            inactive_units: <span class="number">1</span>,
+<a href=#1233 id=1233 data-nosnippet>1233</a>            jobs_queued: <span class="number">0</span>,
+<a href=#1234 id=1234 data-nosnippet>1234</a>            loaded_units: <span class="number">1</span>,
+<a href=#1235 id=1235 data-nosnippet>1235</a>            masked_units: <span class="number">0</span>,
+<a href=#1236 id=1236 data-nosnippet>1236</a>            mount_units: <span class="number">0</span>,
+<a href=#1237 id=1237 data-nosnippet>1237</a>            not_found_units: <span class="number">0</span>,
+<a href=#1238 id=1238 data-nosnippet>1238</a>            path_units: <span class="number">0</span>,
+<a href=#1239 id=1239 data-nosnippet>1239</a>            scope_units: <span class="number">0</span>,
+<a href=#1240 id=1240 data-nosnippet>1240</a>            service_units: <span class="number">0</span>,
+<a href=#1241 id=1241 data-nosnippet>1241</a>            slice_units: <span class="number">0</span>,
+<a href=#1242 id=1242 data-nosnippet>1242</a>            socket_units: <span class="number">0</span>,
+<a href=#1243 id=1243 data-nosnippet>1243</a>            target_units: <span class="number">0</span>,
+<a href=#1244 id=1244 data-nosnippet>1244</a>            timer_units: <span class="number">1</span>,
+<a href=#1245 id=1245 data-nosnippet>1245</a>            timer_persistent_units: <span class="number">0</span>,
+<a href=#1246 id=1246 data-nosnippet>1246</a>            timer_remain_after_elapse: <span class="number">0</span>,
+<a href=#1247 id=1247 data-nosnippet>1247</a>            total_units: <span class="number">0</span>,
+<a href=#1248 id=1248 data-nosnippet>1248</a>            unit_files: UnitFilesStats::default(),
+<a href=#1249 id=1249 data-nosnippet>1249</a>            service_stats: HashMap::new(),
+<a href=#1250 id=1250 data-nosnippet>1250</a>            timer_stats: HashMap::new(),
+<a href=#1251 id=1251 data-nosnippet>1251</a>            unit_states: HashMap::new(),
+<a href=#1252 id=1252 data-nosnippet>1252</a>            collection_timings: UnitsCollectionTimings::default(),
+<a href=#1253 id=1253 data-nosnippet>1253</a>        };
+<a href=#1254 id=1254 data-nosnippet>1254</a>        <span class="kw">let </span><span class="kw-2">mut </span>stats = SystemdUnitStats::default();
+<a href=#1255 id=1255 data-nosnippet>1255</a>        <span class="kw">let </span>systemd_unit = get_unit_file();
+<a href=#1256 id=1256 data-nosnippet>1256</a>        parse_unit(<span class="kw-2">&amp;mut </span>stats, <span class="kw-2">&amp;</span>systemd_unit);
+<a href=#1257 id=1257 data-nosnippet>1257</a>        <span class="macro">assert_eq!</span>(expected_stats, stats);
+<a href=#1258 id=1258 data-nosnippet>1258</a>    }
+<a href=#1259 id=1259 data-nosnippet>1259</a>
+<a href=#1260 id=1260 data-nosnippet>1260</a>    <span class="attr">#[test]
+<a href=#1261 id=1261 data-nosnippet>1261</a>    </span><span class="kw">fn </span>test_unit_parse_activating() {
+<a href=#1262 id=1262 data-nosnippet>1262</a>        <span class="kw">let </span><span class="kw-2">mut </span>activating_unit = get_unit_file();
+<a href=#1263 id=1263 data-nosnippet>1263</a>        activating_unit.active_state = String::from(<span class="string">"activating"</span>);
+<a href=#1264 id=1264 data-nosnippet>1264</a>        <span class="kw">let </span><span class="kw-2">mut </span>stats = SystemdUnitStats::default();
+<a href=#1265 id=1265 data-nosnippet>1265</a>        parse_unit(<span class="kw-2">&amp;mut </span>stats, <span class="kw-2">&amp;</span>activating_unit);
+<a href=#1266 id=1266 data-nosnippet>1266</a>        <span class="macro">assert_eq!</span>(stats.activating_units, <span class="number">1</span>);
+<a href=#1267 id=1267 data-nosnippet>1267</a>        <span class="macro">assert_eq!</span>(stats.active_units, <span class="number">0</span>);
+<a href=#1268 id=1268 data-nosnippet>1268</a>        <span class="macro">assert_eq!</span>(stats.inactive_units, <span class="number">0</span>);
+<a href=#1269 id=1269 data-nosnippet>1269</a>    }
+<a href=#1270 id=1270 data-nosnippet>1270</a>
+<a href=#1271 id=1271 data-nosnippet>1271</a>    <span class="attr">#[test]
+<a href=#1272 id=1272 data-nosnippet>1272</a>    </span><span class="kw">fn </span>test_iterators() {
+<a href=#1273 id=1273 data-nosnippet>1273</a>        <span class="macro">assert!</span>(SystemdUnitActiveState::iter().collect::&lt;Vec&lt;<span class="kw">_</span>&gt;&gt;().len() &gt; <span class="number">0</span>);
+<a href=#1274 id=1274 data-nosnippet>1274</a>        <span class="macro">assert!</span>(SystemdUnitLoadState::iter().collect::&lt;Vec&lt;<span class="kw">_</span>&gt;&gt;().len() &gt; <span class="number">0</span>);
+<a href=#1275 id=1275 data-nosnippet>1275</a>    }
+<a href=#1276 id=1276 data-nosnippet>1276</a>
+<a href=#1277 id=1277 data-nosnippet>1277</a>    <span class="attr">#[tokio::test]
+<a href=#1278 id=1278 data-nosnippet>1278</a>    </span><span class="kw">async fn </span>test_count_unit_files_by_type() {
+<a href=#1279 id=1279 data-nosnippet>1279</a>        <span class="kw">let </span>dir = tempfile::tempdir().expect(<span class="string">"Unable to create temp dir"</span>);
+<a href=#1280 id=1280 data-nosnippet>1280</a>        <span class="kw">let </span>path = dir.path();
+<a href=#1281 id=1281 data-nosnippet>1281</a>
+<a href=#1282 id=1282 data-nosnippet>1282</a>        std::fs::write(path.join(<span class="string">"sshd.service"</span>), <span class="string">""</span>).unwrap();
+<a href=#1283 id=1283 data-nosnippet>1283</a>        std::fs::write(path.join(<span class="string">"nginx.service"</span>), <span class="string">""</span>).unwrap();
+<a href=#1284 id=1284 data-nosnippet>1284</a>        std::fs::write(path.join(<span class="string">"boot.mount"</span>), <span class="string">""</span>).unwrap();
+<a href=#1285 id=1285 data-nosnippet>1285</a>        std::fs::write(path.join(<span class="string">"swap.swap"</span>), <span class="string">""</span>).unwrap();
+<a href=#1286 id=1286 data-nosnippet>1286</a>        std::fs::create_dir(path.join(<span class="string">"multi-user.target.wants"</span>)).unwrap();
+<a href=#1287 id=1287 data-nosnippet>1287</a>
+<a href=#1288 id=1288 data-nosnippet>1288</a>        <span class="kw">let </span>counts = count_unit_files_by_type(path.to_str().unwrap()).<span class="kw">await</span>;
+<a href=#1289 id=1289 data-nosnippet>1289</a>        <span class="macro">assert_eq!</span>(counts.get(<span class="string">"service"</span>), <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span><span class="number">2</span>));
+<a href=#1290 id=1290 data-nosnippet>1290</a>        <span class="macro">assert_eq!</span>(counts.get(<span class="string">"mount"</span>), <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span><span class="number">1</span>));
+<a href=#1291 id=1291 data-nosnippet>1291</a>        <span class="macro">assert_eq!</span>(counts.get(<span class="string">"swap"</span>), <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span><span class="number">1</span>));
+<a href=#1292 id=1292 data-nosnippet>1292</a>        <span class="macro">assert_eq!</span>(counts.get(<span class="string">"wants"</span>), <span class="prelude-val">None</span>);
+<a href=#1293 id=1293 data-nosnippet>1293</a>        <span class="macro">assert_eq!</span>(counts.len(), <span class="number">3</span>);
+<a href=#1294 id=1294 data-nosnippet>1294</a>    }
+<a href=#1295 id=1295 data-nosnippet>1295</a>
+<a href=#1296 id=1296 data-nosnippet>1296</a>    <span class="attr">#[tokio::test]
+<a href=#1297 id=1297 data-nosnippet>1297</a>    </span><span class="kw">async fn </span>test_count_unit_files_by_type_nonexistent_dir() {
+<a href=#1298 id=1298 data-nosnippet>1298</a>        <span class="kw">let </span>counts = count_unit_files_by_type(<span class="string">"/nonexistent/path"</span>).<span class="kw">await</span>;
+<a href=#1299 id=1299 data-nosnippet>1299</a>        <span class="macro">assert!</span>(counts.is_empty());
+<a href=#1300 id=1300 data-nosnippet>1300</a>    }
+<a href=#1301 id=1301 data-nosnippet>1301</a>
+<a href=#1302 id=1302 data-nosnippet>1302</a>    <span class="attr">#[tokio::test]
+<a href=#1303 id=1303 data-nosnippet>1303</a>    </span><span class="kw">async fn </span>test_collect_unit_files_stats_with_fs_root() {
+<a href=#1304 id=1304 data-nosnippet>1304</a>        <span class="kw">let </span>root = tempfile::tempdir().expect(<span class="string">"Unable to create temp dir"</span>);
+<a href=#1305 id=1305 data-nosnippet>1305</a>        <span class="kw">let </span>root_path = root.path();
+<a href=#1306 id=1306 data-nosnippet>1306</a>
+<a href=#1307 id=1307 data-nosnippet>1307</a>        <span class="kw">let </span>gen_dir = root_path.join(<span class="string">"run/systemd/generator"</span>);
+<a href=#1308 id=1308 data-nosnippet>1308</a>        std::fs::create_dir_all(<span class="kw-2">&amp;</span>gen_dir).unwrap();
+<a href=#1309 id=1309 data-nosnippet>1309</a>        std::fs::write(gen_dir.join(<span class="string">"boot.mount"</span>), <span class="string">""</span>).unwrap();
+<a href=#1310 id=1310 data-nosnippet>1310</a>        std::fs::write(gen_dir.join(<span class="string">"swap.swap"</span>), <span class="string">""</span>).unwrap();
+<a href=#1311 id=1311 data-nosnippet>1311</a>
+<a href=#1312 id=1312 data-nosnippet>1312</a>        <span class="kw">let </span>transient_dir = root_path.join(<span class="string">"run/systemd/transient"</span>);
+<a href=#1313 id=1313 data-nosnippet>1313</a>        std::fs::create_dir_all(<span class="kw-2">&amp;</span>transient_dir).unwrap();
+<a href=#1314 id=1314 data-nosnippet>1314</a>        std::fs::write(transient_dir.join(<span class="string">"run-thing.service"</span>), <span class="string">""</span>).unwrap();
+<a href=#1315 id=1315 data-nosnippet>1315</a>
+<a href=#1316 id=1316 data-nosnippet>1316</a>        <span class="kw">let </span>user_transient = root_path.join(<span class="string">"run/user/1000/systemd/transient"</span>);
+<a href=#1317 id=1317 data-nosnippet>1317</a>        std::fs::create_dir_all(<span class="kw-2">&amp;</span>user_transient).unwrap();
+<a href=#1318 id=1318 data-nosnippet>1318</a>        std::fs::write(user_transient.join(<span class="string">"app-code.scope"</span>), <span class="string">""</span>).unwrap();
+<a href=#1319 id=1319 data-nosnippet>1319</a>        std::fs::write(user_transient.join(<span class="string">"app-term.scope"</span>), <span class="string">""</span>).unwrap();
+<a href=#1320 id=1320 data-nosnippet>1320</a>
+<a href=#1321 id=1321 data-nosnippet>1321</a>        <span class="kw">let </span>stats = collect_unit_files_stats(root_path.to_str().unwrap()).<span class="kw">await</span>;
+<a href=#1322 id=1322 data-nosnippet>1322</a>        <span class="macro">assert_eq!</span>(stats.root.generated.get(<span class="string">"mount"</span>), <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span><span class="number">1</span>));
+<a href=#1323 id=1323 data-nosnippet>1323</a>        <span class="macro">assert_eq!</span>(stats.root.generated.get(<span class="string">"swap"</span>), <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span><span class="number">1</span>));
+<a href=#1324 id=1324 data-nosnippet>1324</a>        <span class="macro">assert_eq!</span>(stats.root.transient.get(<span class="string">"service"</span>), <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span><span class="number">1</span>));
+<a href=#1325 id=1325 data-nosnippet>1325</a>        <span class="macro">assert_eq!</span>(stats.user.transient.get(<span class="string">"scope"</span>), <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span><span class="number">2</span>));
+<a href=#1326 id=1326 data-nosnippet>1326</a>        <span class="macro">assert!</span>(stats.user.generated.is_empty());
+<a href=#1327 id=1327 data-nosnippet>1327</a>    }
+<a href=#1328 id=1328 data-nosnippet>1328</a>}
 </code></pre></div></section></main></body></html>
