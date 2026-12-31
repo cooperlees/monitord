@@ -1120,6 +1120,24 @@ mod tests {
     }
 
     #[test]
+    fn test_version_output_formats() {
+        let mut stats = return_monitord_stats();
+        for (version, minor) in [("262-1.fc46", "1"), ("262~rc3-1.fc46", "rc3-1")] {
+            stats.version = version.to_string().try_into().unwrap();
+            assert_eq!(flatten_stats(&stats, "")["version"], version);
+            let fields = serde_json::to_value(&stats.version).unwrap();
+            assert_eq!(
+                fields,
+                serde_json::json!({"major": 262, "minor": minor, "revision": null, "os": "fc46"})
+            );
+            // The structured form has no separator information.
+            let decoded: crate::system::SystemdVersion = serde_json::from_value(fields).unwrap();
+            assert_eq!(decoded, stats.version);
+            assert_eq!(decoded.to_string(), format!("262.{minor}.fc46"));
+        }
+    }
+
+    #[test]
     fn test_collector_transport_serializes_as_integer_everywhere() {
         // The repr discriminants are the gauge values, so json/json-pretty
         // report the same integers as json-flat — not strings.

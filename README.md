@@ -659,6 +659,13 @@ collect from them.
 
 ## Output Formats
 
+The D-Bus `Manager.Version` property and varlink `Manager.Describe` reply
+share the [SystemdVersion parser](https://github.com/cooperlees/monitord/blob/main/src/system.rs).
+After an optional `v`, only the leading number is required. `json` and `json-pretty`
+report `major`, `minor`, `revision` and `os`. The [json-flat formatter](https://github.com/cooperlees/monitord/blob/main/src/json.rs)
+uses `Display` to keep the original separators, so `262-1.fc46` and
+`262.1.fc46` stay distinct even though both produce the same four fields.
+
 ### json
 
 Normal `serde_json` non pretty JSON. All on one line. Most compact format.
