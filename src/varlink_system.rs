@@ -35,6 +35,7 @@ pub type SharedDescribe = Shared<BoxFuture<'static, Result<ManagerRuntime, Arc<a
 /// No `spawn_blocking` here, unlike the streaming `io.systemd.Metrics.List`
 /// call in `varlink_units`: a single-shot zlink call holds no `!Send` stream
 /// across an await, so it runs on the main runtime like any other future.
+#[tracing::instrument(level = "debug", name = "varlink_describe", skip_all)]
 pub(crate) async fn describe_runtime(
     endpoint: &crate::varlink::endpoint::VarlinkEndpoint,
 ) -> anyhow::Result<ManagerRuntime> {
