@@ -81,11 +81,12 @@ pub enum SystemdSystemState {
 /// rather than these fields — today it feature-detects instead, by looking for
 /// the metrics a systemd release added.
 ///
-/// Format: `major[.minor][.revision][.os]` (e.g. "256.1.fc40",
-/// "255.6-9.9.hs+fb.el9", "260~rc1-5.fc45", "262-1.fc46").
+/// Only the leading number (after an optional `v`) is required. The remaining
+/// fields are best effort. Keep the spelling for json-flat, since e.g.
+/// "262-1.fc46" and "262.1.fc46" have identical structured fields.
 ///
 /// [uapi]: https://uapi-group.org/specifications/specs/version_format_specification/
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, Eq, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, Eq)]
 pub struct SystemdVersion {
     /// Major version number (e.g. 256)
     major: u32,
@@ -95,7 +96,20 @@ pub struct SystemdVersion {
     revision: Option<u32>,
     /// OS/distribution suffix (e.g. "fc40", "hs+fb.el9")
     os: String,
+    #[serde(skip)]
+    original: Option<String>,
 }
+
+// Equality, like structured JSON, is based on the four parsed fields.
+impl PartialEq for SystemdVersion {
+    fn eq(&self, other: &Self) -> bool {
+        self.major == other.major
+            && self.minor == other.minor
+            && self.revision == other.revision
+            && self.os == other.os
+    }
+}
+
 impl SystemdVersion {
     pub fn new(major: u32, minor: String, revision: Option<u32>, os: String) -> SystemdVersion {
         Self {
@@ -103,15 +117,17 @@ impl SystemdVersion {
             minor,
             revision,
             os,
+            original: None,
         }
     }
 }
 impl fmt::Display for SystemdVersion {
-    /// Dot-joined, skipping parts this version does not have. Note the
-    /// separators are normalised: "260~rc1-5.fc45" renders as
-    /// "260.rc1-5.fc45", since which separator followed the major version is
-    /// not kept.
+    /// Versions built with `new` or deserialized from JSON have only the
+    /// parsed fields, so keep joining those with dots.
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if let Some(original) = &self.original {
+            return f.write_str(original);
+        }
         write!(f, "{}", self.major)?;
         if !self.minor.is_empty() {
             write!(f, ".{}", self.minor)?;
@@ -128,48 +144,32 @@ impl fmt::Display for SystemdVersion {
 impl TryFrom<String> for SystemdVersion {
     type Error = MonitordSystemError;
 
-    fn try_from(s: String) -> Result<Self, Self::Error> {
-        let no_v_version = s.strip_prefix('v').unwrap_or(&s);
-
-        // Handle versions whose major number is followed by a package release
-        // rather than a dotted minor: "260~rc1-5.fc45" (pre-release) and
-        // "262-1.fc46" (Fedora once the release is final). Only a separator
-        // before the first '.' counts — a '-' after one belongs to a distro
-        // minor such as the "6-9" in "969.6-9.9.hs+fb.el9".
-        let first_dot = no_v_version.find('.').unwrap_or(no_v_version.len());
-        if let Some(sep_pos) = no_v_version[..first_dot].find(['~', '-']) {
-            let major = no_v_version[..sep_pos].parse::<u32>()?;
-            let after_sep = &no_v_version[sep_pos + 1..];
-            let mut tilde_parts = after_sep.splitn(2, '.');
-            let minor = tilde_parts.next().unwrap_or("").to_string();
-            let os = tilde_parts.next().unwrap_or("").to_string();
-            return Ok(SystemdVersion {
-                major,
-                minor,
-                revision: None,
-                os,
-            });
+    fn try_from(mut s: String) -> Result<Self, Self::Error> {
+        if s.starts_with('v') {
+            s.remove(0);
         }
+        // UAPI allows a suffix directly after the number ("123a-1") as
+        // well as separators ("123^post1"). Neither is part of the major.
+        let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+        let (major, suffix) = s.split_at(digits);
+        let major = major.parse()?;
+        let rest = suffix
+            .strip_prefix(['.', '~', '-', '^', '_', '+'])
+            .unwrap_or(suffix);
+        let (minor, os) = rest.split_once('.').unwrap_or((rest, ""));
 
-        let mut parts = no_v_version.split('.');
-        let split_count = parts.clone().count();
-        let major = parts
-            .next()
-            .ok_or_else(|| MonitordSystemError::VersionParseError("No valid major version".into()))?
-            .parse::<u32>()?;
-        // A version can be just the major number ("263", as built from an
-        // upstream tarball): no minor, revision or OS suffix to report.
-        let minor = parts.next().unwrap_or_default().to_string();
-        let mut revision = None;
-        if split_count > 3 {
-            revision = parts.next().and_then(|s| s.parse::<u32>().ok());
-        }
-        let os = parts.collect::<Vec<&str>>().join(".");
-        Ok(SystemdVersion {
+        // Only a dotted minor can be followed by a revision. For package
+        // releases like "262-1.fc46" the whole tail is the distro suffix.
+        let (revision, os) = match os.split_once('.') {
+            Some((revision, os)) if suffix.starts_with('.') => (revision.parse().ok(), os),
+            _ => (None, os),
+        };
+        Ok(Self {
             major,
-            minor,
+            minor: minor.to_string(),
             revision,
-            os,
+            os: os.to_string(),
+            original: Some(s),
         })
     }
 }
@@ -286,6 +286,24 @@ mod tests {
     }
 
     #[test]
+    fn test_version_suffixes() -> Result<(), MonitordSystemError> {
+        for (version, minor) in [
+            ("123^post1", "post1"),
+            ("123a-1", "a-1"),
+            ("123_1", "1"),
+            ("123+git", "git"),
+        ] {
+            let parsed = SystemdVersion::try_from(version.to_string())?;
+            assert_eq!(
+                parsed,
+                SystemdVersion::new(123, minor.into(), None, String::new())
+            );
+            assert_eq!(parsed.to_string(), version);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_parsing_systemd_versions() -> Result<(), MonitordSystemError> {
         let parsed: SystemdVersion = "969.1.69.fc69".to_string().try_into()?;
         assert_eq!(
@@ -308,6 +326,7 @@ mod tests {
         );
 
         let parsed: SystemdVersion = String::from("v299.6-9.9.hs+fb.el9").try_into()?;
+        assert_eq!(parsed.to_string(), "299.6-9.9.hs+fb.el9");
         assert_eq!(
             SystemdVersion::new(299, String::from("6-9"), Some(9), String::from("hs+fb.el9")),
             parsed
@@ -356,6 +375,7 @@ mod tests {
         // version monitord cannot read must not silently become 0.
         assert!(SystemdVersion::try_from(String::from("not-a-version")).is_err());
         assert!(SystemdVersion::try_from(String::new()).is_err());
+        assert!(SystemdVersion::try_from(String::from("4294967296-1")).is_err());
 
         Ok(())
     }
