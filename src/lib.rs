@@ -43,6 +43,7 @@ pub mod dbus_stats;
 pub mod json;
 pub mod logging;
 pub mod machines;
+pub mod metric_value_reference;
 pub mod networkd;
 pub mod pid1;
 pub(crate) mod reload_cache;
