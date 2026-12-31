@@ -20,6 +20,7 @@ use tracing::debug;
 use tracing::error;
 
 use tracing::warn;
+use tracing::Instrument;
 
 use crate::config::{name_is_listed, name_is_wanted};
 use crate::timer::TimerStats;
@@ -763,6 +764,10 @@ pub fn shared_metrics(endpoint: crate::varlink::endpoint::VarlinkEndpoint) -> Sh
 }
 
 /// Await the shared stream, turning its shared error back into an owned one.
+///
+/// Each awaiter gets its own span, covering how long it waited: the one stream
+/// can't be a child of all of them.
+#[tracing::instrument(level = "debug", name = "varlink_metrics_wait", skip_all)]
 pub(crate) async fn await_metrics(shared: SharedMetrics) -> anyhow::Result<Arc<Vec<ListOutput>>> {
     shared
         .await
@@ -965,6 +970,20 @@ fn select_timers(timer_names: &[String], config: &crate::config::TimersConfig) -
 ///
 /// Selection runs under a read lock and the varlink round trips hold no lock at
 /// all, so they never block other collectors on the shared `MachineStats` lock.
+#[tracing::instrument(
+    level = "debug",
+    name = "varlink_unit_details",
+    skip_all,
+    fields(
+        services = discovery.service_names.len(),
+        services_from_cache,
+        oneshot_candidates,
+        oneshots_from_cache,
+        timers,
+        timers_from_cache,
+        fetches,
+    )
+)]
 pub async fn apply_unit_details(
     endpoint: &crate::varlink::endpoint::VarlinkEndpoint,
     locked_machine_stats: &Arc<RwLock<MachineStats>>,
@@ -977,6 +996,9 @@ pub async fn apply_unit_details(
         select_oneshot_candidates(&machine_stats.units, &config.units)
     };
     let timers = select_timers(&discovery.timer_names, &config.timers);
+    let span = tracing::Span::current();
+    span.record("oneshot_candidates", candidates.len());
+    span.record("timers", timers.len());
     if candidates.is_empty() && discovery.service_names.is_empty() && timers.is_empty() {
         return Ok(());
     }
@@ -1025,6 +1047,7 @@ pub async fn apply_unit_details(
     // `host_memory` is read once here and shared by every service rather
     // than once per service inside the reader.
     let host_memory = crate::cgroup::read_host_memory().await;
+    let cgroups_span = tracing::debug_span!("service_cgroups", services = service_outputs.len());
     let service_cgroups =
         futures_util::future::join_all(service_outputs.iter().map(|(_, output, _)| {
             let cgroup_path = output
@@ -1059,6 +1082,7 @@ pub async fn apply_unit_details(
                     .await
             }
         }))
+        .instrument(cgroups_span)
         .await;
 
     let mut service_stats: HashMap<String, crate::units::ServiceStats> = HashMap::new();
@@ -1081,9 +1105,11 @@ pub async fn apply_unit_details(
     // Type= is re-read from disk on a reexec too, hence the epoch, not the count.
     let known_types = lock_cache(&ONESHOT_TYPE_CACHE).take(&cache_key, epoch);
     let mut oneshot_types: HashMap<String, bool> = HashMap::new();
+    let mut oneshots_from_cache: u64 = 0;
     for name in candidates {
         if let Some(is_oneshot) = known_types.get(&name) {
             oneshot_types.insert(name, *is_oneshot);
+            oneshots_from_cache += 1;
         } else if let Some(output) = lookup.get(&name).await? {
             let output = output.clone();
             require_unit_context(&name, &output)?;
@@ -1099,7 +1125,7 @@ pub async fn apply_unit_details(
     let known_timers = lock_cache(&TIMER_STATS_CACHE).take(&cache_key, epoch);
     let mut cached_timers: HashMap<String, CachedTimer> = HashMap::new();
     let mut timer_stats: HashMap<String, TimerStats> = HashMap::new();
-    let mut timers_from_cache = 0;
+    let mut timers_from_cache: u64 = 0;
     for name in timers {
         if let Some(entry) = known_timers
             .get(&name)
@@ -1157,6 +1183,10 @@ pub async fn apply_unit_details(
         timers_from_cache,
         fetch_elapsed_ms
     );
+    span.record("services_from_cache", services_from_cache);
+    span.record("oneshots_from_cache", oneshots_from_cache);
+    span.record("timers_from_cache", timers_from_cache);
+    span.record("fetches", lookup.fetches());
     let mut machine_stats = locked_machine_stats.write().await;
     machine_stats.units.timer_persistent_units = timer_stats
         .values()

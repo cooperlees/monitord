@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 use std::time::Instant;
 
-use tracing::debug;
+use tracing::{debug, Instrument};
 
 use crate::timer::TimerStats;
 use crate::units::ServiceStats;
@@ -75,7 +75,22 @@ impl UnitLookup {
     pub async fn get(&mut self, name: &str) -> anyhow::Result<Option<&ListOutput>> {
         if !self.cache.contains_key(name) {
             let start = Instant::now();
-            let reply = self.connection.list(Some(name)).await;
+            let span = tracing::debug_span!(
+                "varlink_unit_list",
+                unit = name,
+                // OTLP export turns these into the span's status
+                otel.status_code = tracing::field::Empty,
+                otel.status_description = tracing::field::Empty,
+            );
+            let reply = self
+                .connection
+                .list(Some(name))
+                .instrument(span.clone())
+                .await;
+            if let Err(err) = &reply {
+                span.record("otel.status_code", "ERROR");
+                span.record("otel.status_description", err.to_string());
+            }
             let elapsed = start.elapsed();
             self.fetches += 1;
             self.fetch_total += elapsed;

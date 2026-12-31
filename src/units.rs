@@ -698,6 +698,7 @@ async fn enumerate_user_transient_dirs(fs_root: &str) -> Vec<String> {
 /// All directory reads are issued in parallel: the three generator directories,
 /// the root transient directory, and user-dir enumeration run concurrently in a
 /// first batch; per-user transient reads run concurrently in a second batch.
+#[tracing::instrument(level = "debug", name = "unit_files")]
 pub async fn collect_unit_files_stats(fs_root: &str) -> UnitFilesStats {
     // Pre-bind formatted paths to extend their lifetime across the join.
     let gen_path = format!("{fs_root}/run/systemd/generator");

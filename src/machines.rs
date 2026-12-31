@@ -6,7 +6,7 @@ use std::time::Duration;
 use futures_util::stream::TryStreamExt;
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock};
-use tracing::{debug, error, warn};
+use tracing::{debug, error, warn, Instrument};
 
 use crate::varlink::endpoint::VarlinkEndpoint;
 use crate::varlink::machine::{ListOutput, Machine, MACHINE_SOCKET_PATH};
@@ -347,6 +347,16 @@ fn machine_endpoint(
     })
 }
 
+/// Spawn onto the join set within `span`: tasks don't inherit the current one,
+/// so the spans they create would each start a trace of their own.
+fn spawn_in<T: Send + 'static>(
+    join_set: &mut tokio::task::JoinSet<T>,
+    span: &tracing::Span,
+    future: impl std::future::Future<Output = T> + Send + 'static,
+) {
+    join_set.spawn(future.instrument(span.clone()));
+}
+
 pub async fn update_machines_stats(
     config: Arc<crate::config::Config>,
     dbus_cell: crate::DbusCell,
@@ -380,13 +390,16 @@ pub async fn update_machines_stats(
         let connector =
             machine_varlink_connector(&config, &cached_connections, &machine, leader_pid).await;
 
+        // Entered only by the tasks below, so spawn them all with `spawn_in`
+        let machine_span = tracing::debug_span!("machine", %machine);
         let mut join_set = tokio::task::JoinSet::new();
 
         if config.pid1.enabled {
-            join_set.spawn(crate::pid1::update_pid1_stats(
-                leader_pid as i32,
-                locked_machine_stats.clone(),
-            ));
+            spawn_in(
+                &mut join_set,
+                &machine_span,
+                crate::pid1::update_pid1_stats(leader_pid as i32, locked_machine_stats.clone()),
+            );
         }
 
         if config.networkd.enabled {
@@ -398,7 +411,7 @@ pub async fn update_machines_stats(
                 .use_varlink(&[config_clone.networkd.varlink])
                 .then(|| machine_endpoint(&connector, MachineSocket::Network))
                 .flatten();
-            join_set.spawn(async move {
+            spawn_in(&mut join_set, &machine_span, async move {
                 if let Some(endpoint) = endpoint {
                     let result = match endpoint {
                         Ok(endpoint) => {
@@ -464,7 +477,7 @@ pub async fn update_machines_stats(
             let machine_name = machine.clone();
             let no_fallback = config.varlink.no_fallback;
             let describe = clone_describe(&manager_describe);
-            join_set.spawn(async move {
+            spawn_in(&mut join_set, &machine_span, async move {
                 if let Some(describe) = describe {
                     let result = match describe {
                         Ok(describe) => {
@@ -504,7 +517,7 @@ pub async fn update_machines_stats(
             let machine_name = machine.clone();
             let no_fallback = config.varlink.no_fallback;
             let describe = clone_describe(&manager_describe);
-            join_set.spawn(async move {
+            spawn_in(&mut join_set, &machine_span, async move {
                 if let Some(describe) = describe {
                     let result = match describe {
                         Ok(describe) => {
@@ -550,7 +563,7 @@ pub async fn update_machines_stats(
                     Some(metrics.and_then(|metrics| manager.map(|manager| (metrics, manager))))
                 })
                 .flatten();
-            join_set.spawn(async move {
+            spawn_in(&mut join_set, &machine_span, async move {
                 if let Some(endpoints) = endpoints {
                     match collect_container_units_varlink(
                         &config_clone,
@@ -591,11 +604,15 @@ pub async fn update_machines_stats(
         }
 
         if config.dbus_stats.enabled {
-            join_set.spawn(crate::dbus_stats::update_machine_dbus_stats(
-                Arc::clone(&config),
-                sdc.clone(),
-                locked_machine_stats.clone(),
-            ));
+            spawn_in(
+                &mut join_set,
+                &machine_span,
+                crate::dbus_stats::update_machine_dbus_stats(
+                    Arc::clone(&config),
+                    sdc.clone(),
+                    locked_machine_stats.clone(),
+                ),
+            );
         }
 
         let mut had_error = false;
@@ -679,6 +696,19 @@ mod tests {
     use zbus::OwnedObjectPath;
 
     use super::{decide_cache_action, CacheAction};
+
+    #[tokio::test]
+    async fn test_spawn_in_keeps_the_span() {
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::Registry::default());
+        let machine_span = tracing::debug_span!("machine");
+        let mut join_set = tokio::task::JoinSet::new();
+        super::spawn_in(&mut join_set, &machine_span, async {
+            tracing::Span::current().id()
+        });
+        let id = join_set.join_next().await.expect("one task").expect("ran");
+        assert!(id.is_some());
+        assert_eq!(id, machine_span.id());
+    }
 
     #[test]
     fn test_filter_machines() {
