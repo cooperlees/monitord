@@ -10,12 +10,19 @@ jobs:
     runs-on: ubuntu-latest
 
     strategy:
+      # One target failing must not stop the others from being uploaded
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
             artifact: monitord-linux-amd64
           - target: aarch64-unknown-linux-gnu
             artifact: monitord-linux-aarch64
+          # Static builds. The glibc ones above stay the default.
+          - target: x86_64-unknown-linux-musl
+            artifact: monitord-linux-amd64-musl
+          - target: aarch64-unknown-linux-musl
+            artifact: monitord-linux-aarch64-musl
 
     steps:
       - uses: actions/checkout@v7.0.1
@@ -33,6 +40,8 @@ jobs:
       - name: Build release binary
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          # Ships with Rust, as does musl, so this needs no cross toolchain
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
         run: cargo build --release --all-features --target ${{ matrix.target }}
 
       - name: Rename binary

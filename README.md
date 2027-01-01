@@ -119,6 +119,13 @@ Download pre-built binaries from [GitHub Releases](https://github.com/cooperlees
 
 - `monitord-linux-amd64` — x86_64
 - `monitord-linux-aarch64` — ARM64
+- `monitord-linux-amd64-musl` — x86_64, static musl build
+- `monitord-linux-aarch64-musl` — ARM64, static musl build
+
+The default (glibc) builds suit most hosts. The `-musl` ones are fully static, so they run with any
+or no libc, and use less memory but more CPU per collection. musl has no NSS, so
+with `[dbus] user_stats` on, users that aren't in `/etc/passwd` (e.g. from LDAP) are shown by UID.
+[Troubleshooting](#troubleshooting) compares them under "How much does monitord itself use?".
 
 ```bash
 # Example: download and install the latest release (x86_64)
@@ -1291,9 +1298,26 @@ Set `enabled = true` in `[self]`. It needs no privileges.
   run. It is not part of `cpu_user_usec` or `cpu_system_usec`.
 - `self.fd_count` nearing `self.fd_limit`, or `self.memory_anon_bytes` that keeps growing in daemon
   mode, points to a leak.
+- monitord runs at most 2 tokio worker threads and, with glibc, a single malloc arena, so its memory
+  doesn't grow with the host's CPU count. Set `TOKIO_WORKER_THREADS` or `MALLOC_ARENA_MAX` in its
+  environment to override either.
 - `self.{cpu,io,memory}_pressure_usec` and `self.cpu_throttled_usec` cover monitord's whole cgroup.
   Growth there means it was waiting for the host, not doing work. They are missing if the kernel has
   no PSI or cgroup v2.
+
+Builds compared on a 32 CPU host with about 650 units and systemd 261, collecting back to back for 45
+seconds in daemon mode (`[verify]` and `[security]` off). Expect other numbers on other hosts:
+
+| Build | Anonymous memory | RSS | CPU per run | Median run |
+| --- | --- | --- | --- | --- |
+| glibc, monitord 1.5.0 defaults (32 workers, 256 arenas) | 33.0 MB | 38.6 MB | 12.8 ms | 62 ms |
+| **glibc, 2 workers and 1 arena (default)** | 5.9 MB | 11.5 MB | 12.8 ms | 66 ms |
+| musl, 2 workers (`-musl` binaries) | 1.4 MB | 4.3 MB | 17.5 ms | 97 ms |
+| jemalloc, 2 workers | 21.3 MB | 26.9 MB | 12.5 ms | 58 ms |
+| jemalloc, 2 workers, tuned for size | 1.5 MB | 7.2 MB | 17.1 ms | 74 ms |
+| mimalloc, 2 workers | 48.7 MB | 54.4 MB | 13.6 ms | 67 ms |
+
+A one-shot run peaked at 10.7 MB RSS with the 1.5.0 defaults, 8.6 MB with today's and 5.1 MB with musl.
 
 **Collector errors don't crash monitord**
 
