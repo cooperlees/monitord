@@ -119,6 +119,12 @@ Download pre-built binaries from [GitHub Releases](https://github.com/cooperlees
 
 - `monitord-linux-amd64` — x86_64
 - `monitord-linux-aarch64` — ARM64
+- `monitord-linux-amd64-musl` — x86_64, static musl build
+- `monitord-linux-aarch64-musl` — ARM64, static musl build
+
+The default (glibc) builds suit most hosts. The `-musl` ones are fully static, so they run with any
+or no libc, and use less memory but more CPU per collection. musl has no NSS, so
+with `[dbus] user_stats` on, users that aren't in `/etc/passwd` (e.g. from LDAP) are shown by UID.
 
 ```bash
 # Example: download and install the latest release (x86_64)
