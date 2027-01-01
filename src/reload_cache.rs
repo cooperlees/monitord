@@ -136,8 +136,9 @@ where
         if let Some(reason) = miss_reason {
             span.record("cache_miss_reason", reason);
             debug!(
-                "Cache miss for {}: {reason}, age {age_secs:?}s of at most {}s",
+                "Cache miss for {}: {reason} (age {}, limit {}s)",
                 self.location.path.display(),
+                age_secs.map_or("unknown".to_string(), |age| format!("{age}s")),
                 self.location.max_age_secs
             );
             return None;
