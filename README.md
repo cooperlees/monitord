@@ -1291,6 +1291,9 @@ Set `enabled = true` in `[self]`. It needs no privileges.
   run. It is not part of `cpu_user_usec` or `cpu_system_usec`.
 - `self.fd_count` nearing `self.fd_limit`, or `self.memory_anon_bytes` that keeps growing in daemon
   mode, points to a leak.
+- monitord runs at most 2 tokio worker threads and, with glibc, a single malloc arena, so its memory
+  doesn't grow with the host's CPU count. Set `TOKIO_WORKER_THREADS` or `MALLOC_ARENA_MAX` in its
+  environment to override either.
 - `self.{cpu,io,memory}_pressure_usec` and `self.cpu_throttled_usec` cover monitord's whole cgroup.
   Growth there means it was waiting for the host, not doing work. They are missing if the kernel has
   no PSI or cgroup v2.
