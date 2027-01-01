@@ -61,13 +61,36 @@ impl<C, S> Entry<C, S>
 where
     C: PartialEq,
 {
-    /// A collection time in the future means the clock was set back, so the age
-    /// is unknown and the entry is not used.
-    fn is_current(&self, key: &Key<C>, now_secs: u64, max_age_secs: u64) -> bool {
-        self.key == *key
-            && now_secs
-                .checked_sub(self.collected_at_secs)
-                .is_some_and(|age| age < max_age_secs)
+    /// Why this entry can't be used, or `None` if it can. The names end up in
+    /// the `cache_miss_reason` span field.
+    fn miss_reason(&self, key: &Key<C>, now_secs: u64, max_age_secs: u64) -> Option<&'static str> {
+        if self.key.boot_id != key.boot_id {
+            return Some("new_boot");
+        }
+        if self.key.config != key.config {
+            return Some("config_changed");
+        }
+        if self.key.units_load != key.units_load {
+            let unknown = [&self.key.units_load, &key.units_load].contains(&&UnitsLoad::Unknown);
+            // One of the two times PID 1 didn't say when it loaded its units, so
+            // there may not have been a reload
+            return Some(if unknown {
+                "units_load_unknown"
+            } else {
+                "units_reloaded"
+            });
+        }
+        match self.age_secs(now_secs) {
+            None => Some("clock_set_back"),
+            Some(age) if age >= max_age_secs => Some("expired"),
+            Some(_) => None,
+        }
+    }
+
+    /// `None` if it was collected in the future: the clock was set back since,
+    /// so the age is unknown.
+    fn age_secs(&self, now_secs: u64) -> Option<u64> {
+        now_secs.checked_sub(self.collected_at_secs)
     }
 }
 
@@ -97,28 +120,60 @@ where
         }
     }
 
-    /// Records `cache_hit` on the current span, unless the cache is off. Only
-    /// the `collector` span has that field; on any other this does nothing.
+    /// Records `cache_hit`, `cache_age_secs` and, on a miss, `cache_miss_reason`
+    /// on the current span, unless the cache is off. Only the `collector` span
+    /// has those fields; on any other this does nothing.
     pub async fn get(&self) -> Option<S> {
         let key = self.key.as_ref()?;
-        let stats = self.lookup(key).await;
-        tracing::Span::current().record("cache_hit", stats.is_some());
-        stats
+        let now_secs = now_secs();
+        let (entry, miss_reason) = self.lookup(key, now_secs).await;
+        let age_secs = entry.as_ref().and_then(|entry| entry.age_secs(now_secs));
+        let span = tracing::Span::current();
+        span.record("cache_hit", miss_reason.is_none());
+        if let Some(age_secs) = age_secs {
+            span.record("cache_age_secs", age_secs);
+        }
+        if let Some(reason) = miss_reason {
+            span.record("cache_miss_reason", reason);
+            debug!(
+                "Cache miss for {}: {reason}, age {age_secs:?}s of at most {}s",
+                self.location.path.display(),
+                self.location.max_age_secs
+            );
+            return None;
+        }
+        entry.map(|entry| entry.stats)
     }
 
-    async fn lookup(&self, key: &Key<C>) -> Option<S> {
-        let is_current =
-            |entry: &Entry<C, S>| entry.is_current(key, now_secs(), self.location.max_age_secs);
-        let in_memory = self.lock().clone().filter(is_current);
-        if let Some(entry) = in_memory {
-            return Some(entry.stats);
+    /// The best entry there is, and why it can't be used if so.
+    async fn lookup(
+        &self,
+        key: &Key<C>,
+        now_secs: u64,
+    ) -> (Option<Entry<C, S>>, Option<&'static str>) {
+        let miss_reason =
+            |entry: &Entry<C, S>| entry.miss_reason(key, now_secs, self.location.max_age_secs);
+        let in_memory = self.lock().clone();
+        let memory_miss = in_memory.as_ref().map(miss_reason);
+        if memory_miss == Some(None) {
+            return (in_memory, None);
         }
         // Without a boot id a file from a previous boot can't be told apart
-        key.boot_id.as_ref()?;
-        let entry = read(&self.location.path).await.filter(is_current)?;
-        let stats = entry.stats.clone();
-        *self.lock() = Some(entry);
-        Some(stats)
+        let on_disk = match key.boot_id {
+            Some(_) => read(&self.location.path).await,
+            None => None,
+        };
+        let disk_miss = on_disk.as_ref().map(miss_reason);
+        if disk_miss == Some(None) {
+            self.lock().clone_from(&on_disk);
+            return (on_disk, None);
+        }
+        // This process's own entry says more about why than an older file does
+        match (memory_miss, disk_miss) {
+            (Some(reason), _) => (in_memory, reason),
+            (None, Some(reason)) => (on_disk, reason),
+            (None, None) => (None, Some("no_entry")),
+        }
     }
 
     pub async fn put(self, stats: S) {
@@ -226,20 +281,21 @@ mod tests {
     }
 
     #[test]
-    fn test_is_current() {
+    fn test_miss_reason() {
         let wanted = key("boot", UnitsLoad::At(1), "a");
         let cached = entry(wanted.clone(), 1000);
 
-        assert!(cached.is_current(&wanted, 1000, 60));
-        assert!(cached.is_current(&wanted, 1059, 60));
-        assert!(!cached.is_current(&wanted, 1060, 60), "expired");
-        assert!(!cached.is_current(&wanted, 999, 60), "clock was set back");
-        for changed in [
-            key("boot", UnitsLoad::At(2), "a"),
-            key("other", UnitsLoad::At(1), "a"),
-            key("boot", UnitsLoad::At(1), "b"),
+        assert_eq!(cached.miss_reason(&wanted, 1000, 60), None);
+        assert_eq!(cached.miss_reason(&wanted, 1059, 60), None);
+        assert_eq!(cached.miss_reason(&wanted, 1060, 60), Some("expired"));
+        assert_eq!(cached.miss_reason(&wanted, 999, 60), Some("clock_set_back"));
+        for (changed, reason) in [
+            (key("boot", UnitsLoad::At(2), "a"), "units_reloaded"),
+            (key("boot", UnitsLoad::Unknown, "a"), "units_load_unknown"),
+            (key("other", UnitsLoad::At(1), "a"), "new_boot"),
+            (key("boot", UnitsLoad::At(1), "b"), "config_changed"),
         ] {
-            assert!(!cached.is_current(&changed, 1000, 60), "{changed:?}");
+            assert_eq!(cached.miss_reason(&changed, 1000, 60), Some(reason));
         }
     }
 
@@ -274,20 +330,43 @@ mod tests {
         assert_eq!(open(&FIRST, 0).get().await, None, "the cache is off");
 
         let (spans, _guard) = crate::test_spans::capture();
+        static OLD: Memory<String, u64> = Mutex::new(None);
+        *OLD.lock().expect("lock") = Some(entry(key("boot", UnitsLoad::NeverReloaded, "a"), 0));
         for (name, memory, max_age_secs) in [
             ("hit", &FIRST, 60),
             ("miss", &BROKEN, 60),
+            ("old", &OLD, 60),
             ("off", &FIRST, 0),
         ] {
-            let span = tracing::debug_span!("collector", name, cache_hit = tracing::field::Empty);
+            let span = tracing::debug_span!(
+                "collector",
+                name,
+                cache_hit = tracing::field::Empty,
+                cache_miss_reason = tracing::field::Empty,
+                cache_age_secs = tracing::field::Empty,
+            );
             open(memory, max_age_secs).get().instrument(span).await;
         }
-        let cache_hit = |name| {
+        let field = |name, field| {
             let fields = spans.find("collector", "name", name);
-            fields.get("cache_hit").cloned()
+            fields.get(field).cloned()
         };
-        assert_eq!(cache_hit("hit").as_deref(), Some("true"));
-        assert_eq!(cache_hit("miss").as_deref(), Some("false"));
-        assert_eq!(cache_hit("off"), None);
+        assert_eq!(field("hit", "cache_hit").as_deref(), Some("true"));
+        assert_eq!(field("hit", "cache_miss_reason"), None);
+        assert!(field("hit", "cache_age_secs").is_some());
+        assert_eq!(field("miss", "cache_hit").as_deref(), Some("false"));
+        assert_eq!(
+            field("miss", "cache_miss_reason").as_deref(),
+            Some("no_entry")
+        );
+        assert_eq!(field("miss", "cache_age_secs"), None);
+        assert_eq!(
+            field("old", "cache_miss_reason").as_deref(),
+            Some("expired")
+        );
+        assert!(field("old", "cache_age_secs").is_some());
+        for name in ["cache_hit", "cache_miss_reason", "cache_age_secs"] {
+            assert_eq!(field("off", name), None);
+        }
     }
 }

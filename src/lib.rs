@@ -314,6 +314,8 @@ fn spawn_timed<F>(
         success = tracing::field::Empty,
         // Set by `ReloadCache::get`, for the collectors that have one
         cache_hit = tracing::field::Empty,
+        cache_miss_reason = tracing::field::Empty,
+        cache_age_secs = tracing::field::Empty,
         // OTLP export turns these into the span's status
         otel.status_code = tracing::field::Empty,
         otel.status_description = tracing::field::Empty,

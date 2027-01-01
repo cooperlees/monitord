@@ -64,7 +64,7 @@ monitord collects systemd health metrics via D-Bus (and optionally Varlink) and 
 - **Boot blame** — the N slowest units at boot, similar to `systemd-analyze blame`
 - **D-Bus daemon stats** — connection counts, match rules, and per-peer/per-cgroup/per-user breakdowns (dbus-broker and dbus-daemon)
 - **Containers** — recursively collects the same metrics from containers registered with `systemd-machined` (e.g. systemd-nspawn; VMs are skipped)
-- **Unit verification** — runs `systemd-analyze verify` and reports failing unit counts by type and the problem count for each failing unit, cached for 10 minutes by default
+- **Unit verification** — runs `systemd-analyze verify` and reports failing unit counts by type and the problem count for each failing unit, cached for up to an hour by default
 - **Security exposure** — runs `systemd-analyze security` and reports each service's exposure score, cached as scores rarely change (see [Security exposure scores](#security-exposure-scores))
 - **systemd-report sources** — opt-in pass-through of every other `io.systemd.Metrics` source in `/run/systemd/report/` (systemd v260+, see [systemd-report sources](#systemd-report-sources))
 
@@ -356,7 +356,7 @@ enabled = false
 # Results are cached until systemd reloads its units, for at most this many
 # seconds. Unit files and binaries changed without a daemon-reload can take that
 # long to be noticed. 0 turns the cache off
-cache_max_age_secs = 600
+cache_max_age_secs = 3600
 # Directory where the cache file is stored (optional)
 # Defaults to /run/monitord if not set; avoid world-writable dirs like /tmp when running privileged
 # cache_dir = /run/monitord
