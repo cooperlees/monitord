@@ -48,7 +48,7 @@ pub struct TimerStats {
 
 pub const TIMER_STATS_FIELD_NAMES: &[&str] = &TimerStats::FIELD_NAMES_AS_ARRAY;
 
-#[tracing::instrument(level = "debug", skip(connection))]
+#[tracing::instrument(level = "debug", skip_all, fields(unit = %unit.name))]
 pub async fn collect_timer_stats(
     connection: &zbus::Connection,
     unit: &crate::units::ListedUnit,

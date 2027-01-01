@@ -283,8 +283,8 @@ pub struct VerifyConfig {
     /// D-Bus while the rest move to varlink.
     pub varlink: bool,
     /// How long results are reused while PID 1 has not reloaded its units.
-    /// 0 turns the cache off. Shorter than for `[security]`, as some problems
-    /// come and go without a reload, such as a missing binary.
+    /// 0 turns the cache off. Problems that come and go without a reload, such
+    /// as a missing binary, can take this long to be noticed.
     pub cache_max_age_secs: u64,
     pub cache_dir: String,
     pub allowlist: HashSet<String>,
@@ -295,7 +295,7 @@ impl Default for VerifyConfig {
         VerifyConfig {
             enabled: false,
             varlink: true,
-            cache_max_age_secs: 600,
+            cache_max_age_secs: 3600,
             cache_dir: "/run/monitord".to_string(),
             allowlist: HashSet::new(),
             blocklist: HashSet::new(),

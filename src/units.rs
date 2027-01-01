@@ -463,7 +463,7 @@ pub(crate) fn compute_time_in_state(now_usec: u64, state_change_timestamp: u64) 
     Some(now_usec.saturating_sub(state_change_timestamp))
 }
 
-#[tracing::instrument(level = "debug", skip(connection))]
+#[tracing::instrument(level = "debug", skip_all, fields(unit = %unit.name))]
 async fn get_time_in_state(
     connection: Option<&zbus::Connection>,
     unit: &ListedUnit,
@@ -562,7 +562,7 @@ pub async fn parse_state(
     Ok((did_dbus_fetch, Some(entry)))
 }
 
-#[tracing::instrument(level = "debug", skip(connection))]
+#[tracing::instrument(level = "debug", skip_all, fields(unit = %unit.name))]
 async fn is_oneshot_service_unit(
     connection: &zbus::Connection,
     unit: &ListedUnit,
