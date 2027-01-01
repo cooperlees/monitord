@@ -283,8 +283,8 @@
 <a href=#283 id=283 data-nosnippet>283</a>    /// D-Bus while the rest move to varlink.
 <a href=#284 id=284 data-nosnippet>284</a>    </span><span class="kw">pub </span>varlink: bool,
 <a href=#285 id=285 data-nosnippet>285</a>    <span class="doccomment">/// How long results are reused while PID 1 has not reloaded its units.
-<a href=#286 id=286 data-nosnippet>286</a>    /// 0 turns the cache off. Shorter than for `[security]`, as some problems
-<a href=#287 id=287 data-nosnippet>287</a>    /// come and go without a reload, such as a missing binary.
+<a href=#286 id=286 data-nosnippet>286</a>    /// 0 turns the cache off. Problems that come and go without a reload, such
+<a href=#287 id=287 data-nosnippet>287</a>    /// as a missing binary, can take this long to be noticed.
 <a href=#288 id=288 data-nosnippet>288</a>    </span><span class="kw">pub </span>cache_max_age_secs: u64,
 <a href=#289 id=289 data-nosnippet>289</a>    <span class="kw">pub </span>cache_dir: String,
 <a href=#290 id=290 data-nosnippet>290</a>    <span class="kw">pub </span>allowlist: HashSet&lt;String&gt;,
@@ -295,7 +295,7 @@
 <a href=#295 id=295 data-nosnippet>295</a>        VerifyConfig {
 <a href=#296 id=296 data-nosnippet>296</a>            enabled: <span class="bool-val">false</span>,
 <a href=#297 id=297 data-nosnippet>297</a>            varlink: <span class="bool-val">true</span>,
-<a href=#298 id=298 data-nosnippet>298</a>            cache_max_age_secs: <span class="number">600</span>,
+<a href=#298 id=298 data-nosnippet>298</a>            cache_max_age_secs: <span class="number">3600</span>,
 <a href=#299 id=299 data-nosnippet>299</a>            cache_dir: <span class="string">"/run/monitord"</span>.to_string(),
 <a href=#300 id=300 data-nosnippet>300</a>            allowlist: HashSet::new(),
 <a href=#301 id=301 data-nosnippet>301</a>            blocklist: HashSet::new(),
