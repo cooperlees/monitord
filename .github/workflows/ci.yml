@@ -40,3 +40,42 @@ jobs:
         run: |
           ls -lh target/debug/
           ls -lh target/release/
+
+  # The static binaries release-binaries.yml publishes, tested on their own CPU
+  # architecture
+  musl:
+    name: musl ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+
+    env:
+      # Same linker as release-binaries.yml
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cargo test
+        run: cargo test --all-features --target ${{ matrix.target }}
+
+      - name: Cargo release build
+        run: cargo build --release --all-features --target ${{ matrix.target }}
+
+      - name: Check the binary is static and runs
+        run: |
+          binary=target/${{ matrix.target }}/release/monitord
+          ls -lh "$binary"
+          file "$binary" | grep -E 'static-pie linked|statically linked'
+          "$binary" --version
